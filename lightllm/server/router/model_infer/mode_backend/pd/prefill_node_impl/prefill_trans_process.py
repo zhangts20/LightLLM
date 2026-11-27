@@ -16,6 +16,7 @@ from lightllm.server.core.objs import StartArgs
 from ..kv_transporter import create_kv_transporter
 from lightllm.utils.error_utils import log_exception
 from lightllm.utils.device_utils import is_maca
+from lightllm.utils.dist_utils import local_cuda_index
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
 
@@ -57,7 +58,7 @@ def _init_env(
 
     module_ready = False
     try:
-        torch.cuda.set_device(device_id)
+        torch.cuda.set_device(local_cuda_index(device_id))
         graceful_registry(inspect.currentframe().f_code.co_name)
         task_out_queue.put("proc_start")
 
@@ -188,7 +189,7 @@ class _PrefillTransModule:
 
     @log_exception
     def recv_task_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
 
         while True:
             obj: Union[PDChunckedTransTask, PDAbortReq] = self.task_in_queue.get()
@@ -208,7 +209,7 @@ class _PrefillTransModule:
 
     @log_exception
     def local_copy_kv_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             trans_task: PDChunckedTransTask = self.local_copy_kv_queue.get()
 
@@ -288,7 +289,7 @@ class _PrefillTransModule:
 
     @log_exception
     def ready_transfer_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             sync_event, trans_task = self.ready_transfer_queue.get()
             trans_task: PDChunckedTransTask = trans_task
@@ -402,7 +403,7 @@ class _PrefillTransModule:
 
     @log_exception
     def write_peer_kv_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             trans_task = self.write_peer_kv_queue.get()
             trans_task: PDChunckedTransTask = trans_task
@@ -500,7 +501,7 @@ class _PrefillTransModule:
 
     @log_exception
     def success_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             trans_task: PDChunckedTransTask = self.success_queue.get()
             # 写回后，回收页面
@@ -522,7 +523,7 @@ class _PrefillTransModule:
 
     @log_exception
     def fail_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
             # 一张 prefill 发给多张 decode 时，分片共用同一个 src page。只让上报的那一片归还。

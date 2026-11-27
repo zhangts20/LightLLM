@@ -57,7 +57,9 @@ def _serve(backend, device_id: int, path: str) -> None:
         outgoing: "queue.Queue" = queue.Queue()
         outgoing.put(("ready", "proc_start"))
 
-        torch.cuda.set_device(device_id)
+        from lightllm.utils.dist_utils import local_cuda_index
+
+        torch.cuda.set_device(local_cuda_index(device_id))
         copy_stream = torch.cuda.Stream(priority=0)
         node_world_size = backend.node_world_size
         # 只保留本 rank 的 KV。别的 rank 通过 IPC 映射进来之后，.device 会被改成本卡，

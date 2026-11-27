@@ -22,6 +22,7 @@ from lightllm.server.core.objs import StartArgs
 from ..kv_transporter import create_kv_transporter
 from lightllm.utils.error_utils import log_exception
 from lightllm.utils.device_utils import is_maca
+from lightllm.utils.dist_utils import local_cuda_index
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
 
@@ -81,7 +82,7 @@ def _init_env(
 
     module_ready = False
     try:
-        torch.cuda.set_device(device_id)
+        torch.cuda.set_device(local_cuda_index(device_id))
         graceful_registry(inspect.currentframe().f_code.co_name)
 
         task_out_queue.put("proc_start")
@@ -440,7 +441,7 @@ class _DecodeTransModule:
     def accept_peer_task_loop(
         self,
     ):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             # notify update
             try:
@@ -663,7 +664,7 @@ class _DecodeTransModule:
 
     @log_exception
     def _release_held_pages_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         logged = set()
         while True:
             with self._held_lock:
@@ -765,7 +766,7 @@ class _DecodeTransModule:
 
     @log_exception
     def request_page_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             item = self.request_page_task_queue.get()
             tasks: List[PDChunckedTransTask] = item if isinstance(item, list) else [item]
@@ -784,7 +785,7 @@ class _DecodeTransModule:
 
     @log_exception
     def read_page_to_mems_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             trans_task: PDChunckedTransTask = self.ready_page_task_queue.get()
             if is_maca() and not self._wait_maca_recv(
@@ -815,7 +816,7 @@ class _DecodeTransModule:
 
     @log_exception
     def success_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             copy_end_event, copy_start_event, trans_task = self.success_queue.get()
             trans_task: PDChunckedTransTask = trans_task
@@ -846,7 +847,7 @@ class _DecodeTransModule:
 
     @log_exception
     def fail_loop(self):
-        torch.cuda.set_device(self.device_id)
+        torch.cuda.set_device(local_cuda_index(self.device_id))
         while True:
             trans_task: PDChunckedTransTask = self.failed_queue.get()
 

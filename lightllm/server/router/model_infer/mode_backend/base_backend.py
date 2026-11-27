@@ -216,6 +216,10 @@ class ModeBackend:
         # 用于协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         self.node_broadcast_tensor = torch.tensor([0], dtype=torch.int32, device=device, requires_grad=False)
         self.node_nccl_group = create_new_group_for_current_node(self.backend_runtime.dist_backend)
+        # 沐曦 PD 上各卡空闲 token 取最小值。非该路径保持 None，调度时直接用本卡数值。
+        self._maca_can_alloc_tensor = None
+        if self.is_pd_mode and is_maca() and self.node_world_size > 1:
+            self._maca_can_alloc_tensor = torch.zeros((1,), dtype=torch.int64, device=device)
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         if self.is_multinode_tp:
@@ -499,6 +503,16 @@ class ModeBackend:
         if flags & 2:
             self._read_pd_trans_io_buffer_and_update_req_status()
 
+    def _maca_pd_sync_can_alloc(self, can_alloc_token_num: int) -> int:
+        # 两张卡各自的空闲 token 数差一点时，一张卡会把请求放进本步，另一张会暂停。
+        # 后面的集合通信就对不齐。取最小值，两边用同一份预算。
+        tensor = self._maca_can_alloc_tensor
+        if tensor is None:
+            return can_alloc_token_num
+        tensor.fill_(can_alloc_token_num)
+        all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.node_nccl_group, async_op=False)
+        return tensor.item()
+
     def _try_read_new_reqs_normal(self):
         if self.is_master_in_node:
             if self.shm_reqs_io_buffer.is_ready():
@@ -704,7 +718,7 @@ class ModeBackend:
         wait_pause_count = 0
         prefill_tokens = 0
 
-        can_alloc_token_num = g_infer_context.get_can_alloc_token_num()
+        can_alloc_token_num = self._maca_pd_sync_can_alloc(g_infer_context.get_can_alloc_token_num())
 
         for req_obj in ready_reqs:
 

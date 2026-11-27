@@ -1,7 +1,7 @@
 import pickle
+import torch
 import torch.multiprocessing as mp
-import random
-from typing import List, Tuple
+from typing import List
 from lightllm.server.router.model_infer.infer_batch import InferReq
 from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask, PDDecodeNodeInfo
 from lightllm.server.core.objs import FinishStatus
@@ -9,6 +9,7 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import is_maca, kv_trans_use_p2p
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.mode_backend.chunked_prefill.impl import ChunkedPrefillBackend
+from lightllm.distributed.communication_op import broadcast
 
 logger = init_logger(__name__)
 
@@ -23,7 +24,50 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
 
     def init_custom(self):
         assert kv_trans_use_p2p()
+        # 多卡时 rank 0 把还在等 decode 的请求 id 广播给本节点。单卡不需要这块缓冲。
+        self._maca_ready_req_buf = None
+        if is_maca() and self.node_world_size > 1:
+            cap = self.args.running_max_req_size
+            self._maca_ready_req_buf = torch.full(
+                (cap + 1,), -1, dtype=torch.int32, device=self.node_broadcast_tensor.device
+            )
         return
+
+    def _maca_decode_waiting_ready(self, req_obj: InferReq) -> bool:
+        if req_obj is None or req_obj.infer_aborted or not getattr(req_obj, "pd_wait_decode_node", False):
+            return False
+        if req_obj.sampling_param.pd_decode_node is not None:
+            return True
+        return req_obj.sampling_param.shm_param.pd_kv_trans_params.data_len > 0
+
+    def _maca_sync_decode_ready_req_ids(self, req_ids: List[int]) -> set:
+        # 只有 rank 0 看共享内存。广播出去的名单两张卡一起用，避免一张卡先往下走。
+        # 已经挂上 decode 的请求不再放进名单，过滤时只查还在等的请求。
+        buf = self._maca_ready_req_buf
+        if buf is None:
+            return {
+                request_id
+                for request_id in req_ids
+                if self._maca_decode_waiting_ready(g_infer_context.requests_mapping.get(request_id))
+            }
+        if self.is_master_in_node:
+            n = 0
+            cap = buf.numel() - 1
+            for request_id in req_ids:
+                if n >= cap:
+                    break
+                if self._maca_decode_waiting_ready(g_infer_context.requests_mapping.get(request_id)):
+                    buf[n + 1] = request_id
+                    n += 1
+            buf[0] = n
+        broadcast(
+            buf,
+            src=self.args.node_rank * self.node_world_size,
+            group=self.node_nccl_group,
+            async_op=False,
+        )
+        n = buf[0].item()
+        return set(buf[1 : n + 1].tolist())
 
     def _filter_not_ready_reqs(self, req_ids: List[int]) -> List[InferReq]:
         """
@@ -32,6 +76,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         传输没有完成的请求。
         """
         ans_list: List[InferReq] = []
+        ready_decode_ids = self._maca_sync_decode_ready_req_ids(req_ids) if is_maca() else None
         for request_id in req_ids:
             req_obj: InferReq = g_infer_context.requests_mapping[request_id]
 
@@ -51,11 +96,11 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                 and getattr(req_obj, "pd_wait_decode_node", False)
                 and not req_obj.infer_aborted
             ):
+                if request_id not in ready_decode_ids:
+                    continue
                 if not self._maca_attach_decode_node(req_obj):
                     continue
-                token = getattr(req_obj, "pd_deferred_token", None)
-                if token is None:
-                    continue
+                token = req_obj.pd_deferred_token
                 self._prefill_chuncked_handle_func(req_obj, token[0], token[1], token[2])
                 if not getattr(req_obj, "pd_skip_token_output", False):
                     self._maca_publish_held_token(req_obj)
@@ -148,11 +193,7 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         return
 
     def _maca_publish_held_token(self, req_obj: InferReq):
-        pending = getattr(req_obj, "pd_deferred_publish", None)
-        req_obj.pd_deferred_publish = None
-        if not pending:
-            return
-        next_token_id, next_token_logprob, next_token_rank, output_len, extra_post = pending
+        next_token_id, next_token_logprob, next_token_rank, output_len, extra_post = req_obj.pd_deferred_publish
         if output_len <= 0:
             return
         shm_req = req_obj.shm_req

@@ -603,7 +603,8 @@ class Qwen3NextLinearAttPageHelper:
 
     def _rank_linear_views(self, page_index: int, rank: int, world: int) -> List[torch.Tensor]:
         # 不等 TP 时按目的 rank 的 head 取段。2p4d 不用把 150MB 整页发给每张 decode 卡。
-        if world <= 0 or self.global_linear_k_heads % world != 0 or self.global_linear_v_heads % world != 0:
+        # head 不能整除卡数时不能按段切，调用方会改发整页。
+        if self.global_linear_k_heads % world != 0 or self.global_linear_v_heads % world != 0:
             return []
         k_local = self.global_linear_k_heads // world
         v_local = self.global_linear_v_heads // world

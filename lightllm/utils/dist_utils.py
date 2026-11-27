@@ -154,7 +154,7 @@ def init_distributed_env(kvargs):
     set_dp_rank_in_node(get_global_dp_rank() % dp_size_in_node)
 
     _init_nccl_env()
-    device_id = kvargs["rank_id"] % get_node_world_size()
+    device_id = local_cuda_index(kvargs["rank_id"] % get_node_world_size())
     set_current_device_id(device_id)
 
     _setup_distributed(
@@ -222,6 +222,30 @@ def set_current_rank_in_dp(rank: int):
 
 def get_current_rank_in_dp():
     return int(get_environ("LIGHTLLM_CURRENT_RANK_IN_DP"))
+
+
+def pin_rank_visible_gpu(rank_in_node: int) -> None:
+    # 每个 rank 只留自己那张卡，进程里的设备号就是 0。
+    # KV 的 NCCL 会按对端设备号在本进程里查设备。prefill 只有 0、1 时，decode 的 2 号卡会报 Invalid deviceId。
+    if os.environ.get("LIGHTLLM_ONE_VISIBLE_GPU") == "1":
+        return
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    ids = [item.strip() for item in visible.split(",") if item.strip()]
+    if ids:
+        chosen = ids[rank_in_node] if rank_in_node < len(ids) else ids[-1]
+    else:
+        chosen = str(rank_in_node)
+    os.environ["CUDA_VISIBLE_DEVICES"] = chosen
+    # torch 的 device_count 先看 MACA_VISIBLE_DEVICES。spawn 的 fork 会在它为空时
+    # 填回父进程最初的卡列表，子进程就会按两张卡初始化、实际只有一张。
+    os.environ["MACA_VISIBLE_DEVICES"] = chosen
+    os.environ["LIGHTLLM_ONE_VISIBLE_GPU"] = "1"
+
+
+def local_cuda_index(logical_rank: int) -> int:
+    if os.environ.get("LIGHTLLM_ONE_VISIBLE_GPU") == "1":
+        return 0
+    return logical_rank
 
 
 def set_current_device_id(device_id: int):

@@ -117,6 +117,7 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
 
             def get_o_shape_dtype_device():
                 # 在一个新的 graph 中尝试运行，并不是为了捕获图，是为了尝试得到 o 的形状等信息
+                # empty_cache 必须等这张临时图结束。沐曦在 capture 未结束时调用会断言失败。
                 with self.platform_backend.graph.graph(graph_obj=self.platform_backend.graph.create_graph()):
                     __o = self._context_attention_kernel(_q, _cache_kv, infer_state, layer_weight)
                     o_shape = __o.shape
@@ -124,10 +125,10 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
                     o_device = __o.device
                     del __o
 
-                    import gc
+                import gc
 
-                    gc.collect()
-                    self.platform_backend.runtime.empty_cache()
+                gc.collect()
+                self.platform_backend.runtime.empty_cache()
                 return o_shape, o_dtype, o_device
 
             o_shape, o_dtype, o_device = get_o_shape_dtype_device()

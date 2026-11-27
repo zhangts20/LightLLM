@@ -5,7 +5,6 @@ import socket
 import uuid
 import torch.multiprocessing as mp
 import multiprocessing
-import threading
 import inspect
 import setproctitle
 from typing import Dict, List, Tuple
@@ -204,28 +203,42 @@ async def start_model_process(
     if os.path.exists(socket_path):
         os.remove(socket_path)
 
-    success_event = mp.Event()
-    proc = mp.Process(
-        target=_init_env,
-        args=(
-            args,
-            rank,
-            rank_in_node,
-            node_world_size,
-            info_queue,
-            socket_path,
-            success_event,
-        ),
-    )
-    # 若开启 --enable_torch_memory_saver：必须在 configure_subprocess() 内
-    # 调用 proc.start()，以便子进程继承/完成 torch_memory_saver 的初始化钩子；
-    # 后续 Infer 才能对 KV / weight / cudagraph 等显存做 pause/resume。
-    # 未开启时 Wrapper 为空实现，with 块无额外开销。
+    from lightllm.utils.dist_utils import pin_rank_visible_gpu
     from lightllm.utils.torch_memory_saver_utils import TorchMemorySaverWrapper
 
     torch_memory_saver = TorchMemorySaverWrapper(args.enable_torch_memory_saver)
-    with torch_memory_saver.configure_subprocess():
-        proc.start()
+    saved_env = {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "MACA_VISIBLE_DEVICES": os.environ.get("MACA_VISIBLE_DEVICES"),
+        "LIGHTLLM_ONE_VISIBLE_GPU": os.environ.get("LIGHTLLM_ONE_VISIBLE_GPU"),
+    }
+    # spawn 在 start() 时复制环境。先缩成一张卡再创建进程，子进程 import torch 时就只有设备 0。
+    # 这段没有 await，下一个 rank 要等环境变量恢复后才会进来。
+    pin_rank_visible_gpu(rank_in_node)
+    try:
+        success_event = mp.Event()
+        proc = mp.Process(
+            target=_init_env,
+            args=(
+                args,
+                rank,
+                rank_in_node,
+                node_world_size,
+                info_queue,
+                socket_path,
+                success_event,
+            ),
+        )
+        with torch_memory_saver.configure_subprocess():
+            # 开启 --enable_torch_memory_saver 时，proc.start() 必须留在这个 with 里，
+            # 子进程才能接上 pause/resume 的钩子。没开时这里是空实现。
+            proc.start()
+    finally:
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
     # Use asyncio.to_thread to make the blocking wait non-blocking
     await asyncio.to_thread(success_event.wait, timeout=40)

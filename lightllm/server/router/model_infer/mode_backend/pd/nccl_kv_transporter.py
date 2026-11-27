@@ -20,6 +20,7 @@ from rpyc.utils.server import ThreadedServer
 from lightllm.distributed.pynccl import PyNcclCommunicator, StatelessP2PProcessGroup
 from lightllm.server.pd_io_struct import PDChunckedTransTask, PDAgentMetadata
 from lightllm.utils.device_utils import is_maca
+from lightllm.utils.dist_utils import local_cuda_index
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.net_utils import get_hostname_ip
@@ -52,12 +53,14 @@ def maca_decode_ranks_for_prefill(prefill_rank: int, prefill_tp: int, decode_tp:
 
 
 def maca_prefill_ranks_for_decode(decode_rank: int, prefill_tp: int, decode_tp: int) -> List[int]:
+    # decode 2、prefill 4：rank 0 盖住 prefill 0 和 1。decode 4、prefill 2：rank 0 和 1 都只收 prefill 0。
     _maca_require_tp_multiple(prefill_tp, decode_tp)
     if prefill_tp % decode_tp == 0:
         span = prefill_tp // decode_tp
         start = decode_rank * span
         return list(range(start, start + span))
-    return [decode_rank * prefill_tp // decode_tp]
+    span = decode_tp // prefill_tp
+    return [decode_rank // span]
 
 
 def _maca_node_of(agent_name: str) -> str:
@@ -66,11 +69,28 @@ def _maca_node_of(agent_name: str) -> str:
 
 def maca_kv_local_span(global_heads: int, world: int, rank: int):
     # 全局 head 不能整除时（比如 4 个 KV head、TP=8）一张卡会复制 head，不能按段打包。
-    if world <= 1 or global_heads <= 0 or global_heads % world != 0:
-        return None
-    if rank < 0 or rank >= world:
+    # 只有一张卡时整页就是本卡的段，调用方直接发原页。
+    if world == 1 or global_heads % world != 0:
         return None
     local = global_heads // world
+
+    return local, rank * local
+
+
+def maca_kv_overlap_span(
+    global_heads: int, my_world: int, my_rank: int, peer_world: int, peer_rank: int
+):
+    # 一边的卡数是另一边的整数倍。重叠的就是卡多的那一边自己的 head。
+    # 卡多的那边能整除时，卡少的那边也一定能整除。不能整除就改发整页。
+    # prefill 2、decode 4：发给 decode 0 的是 head 0，发给 decode 1 的是 head 1。
+    if my_world >= peer_world:
+        world, rank = my_world, my_rank
+    else:
+        world, rank = peer_world, peer_rank
+    if global_heads % world != 0:
+        return None
+    local = global_heads // world
+
     return local, rank * local
 
 
@@ -517,7 +537,6 @@ class NcclKVTransporter:
         if trans_task.src_page_index is None:
             return
         key = self._maca_copy_event_key(trans_task)
-        consumers = max(1, int(consumers))
         with self._maca_q_lock:
             current = self._maca_copy_events.get(key)
             if current is None:
@@ -753,7 +772,9 @@ class NcclKVTransporter:
                 peer.stream = stream
                 peer.dst_rank = index + 1
             torch.cuda.set_stream(stream)
-            comm = PyNcclCommunicator(None, self.tp_idx, rank=0, world_size=world, unique_id=unique_id)
+            comm = PyNcclCommunicator(
+                None, local_cuda_index(self.tp_idx), rank=0, world_size=world, unique_id=unique_id
+            )
             self._maca_group_comm = comm
             logger.info(f"maca nccl group ready rank={self.tp_idx} world={world} peers={peers}")
         for index, name in enumerate(peers):
@@ -882,7 +903,7 @@ class NcclKVTransporter:
     def _maca_pair_loop(self, peer_name: str) -> None:
         # 和 CUDA 一样：每个对端节点一条线程、一条 world=2 通信器。
         # 不和别的节点共用线程，就不会在两条通信器之间来回切。
-        torch.cuda.set_device(self.tp_idx)
+        torch.cuda.set_device(local_cuda_index(self.tp_idx))
         epoch = 0
         while True:
             if self._maca_one_peer_step(peer_name, epoch, timeout=120.0):
@@ -891,8 +912,7 @@ class NcclKVTransporter:
                 time.sleep(0.01)
 
     def _maca_nccl_loop(self):
-        torch.cuda.set_device(self.tp_idx)
-        epochs: Dict[str, int] = {}
+        torch.cuda.set_device(local_cuda_index(self.tp_idx))
         pair_threads: Dict[str, threading.Thread] = {}
         last_log = 0.0
         while True:
@@ -920,12 +940,9 @@ class NcclKVTransporter:
             by_node: Dict[str, List[str]] = {}
             for name in peers:
                 by_node.setdefault(_maca_node_of(name), []).append(name)
-            group_peers: List[str] = []
             for names in by_node.values():
-                # 同一台机器上的连续几张卡仍共用一条通信器。不同节点走各自的线程。
-                if self.is_prefill_node and len(names) > 1:
-                    group_peers.extend(names)
-                    continue
+                # 每张对端卡一条线程、一条 world=2 通信器。
+                # 3 人组会让 prefill 进程去访问 decode 的设备号，TP=2 的进程没有设备 2。
                 for name in names:
                     if name in pair_threads:
                         continue
@@ -937,14 +954,7 @@ class NcclKVTransporter:
                     )
                     worker.start()
                     pair_threads[name] = worker
-            if not group_peers:
-                time.sleep(0.01)
-                continue
-            if any(self._maca_inflight(name) for name in group_peers):
-                time.sleep(0.001)
-                continue
-            self._maca_group_turn(group_peers, epochs)
-            time.sleep(0.001)
+            time.sleep(0.01)
 
 
 @dataclass
@@ -1050,7 +1060,7 @@ class _NcclPeer:
     def _get_stream(self) -> torch.cuda.Stream:
         with self._lock:
             if self.stream is None:
-                torch.cuda.set_device(self.transporter.tp_idx)
+                torch.cuda.set_device(local_cuda_index(self.transporter.tp_idx))
                 if is_maca():
                     # 每路对端一条 stream。传输线程一轮只 synchronize 当前这一路。
                     self.stream = torch.cuda.Stream(priority=0)
@@ -1068,7 +1078,7 @@ class _NcclPeer:
             return self.recv_queue
 
     def _recv_page_loop(self, recv_queue: "queue.Queue[Optional[PDChunckedTransTask]]"):
-        torch.cuda.set_device(self.transporter.tp_idx)
+        torch.cuda.set_device(local_cuda_index(self.transporter.tp_idx))
         while True:
             trans_task = recv_queue.get()
             if trans_task is None:
@@ -1093,8 +1103,9 @@ class _NcclPeer:
             payload = self._maca_pack_payload(page_tensor, trans_task, is_recv=True)
             kv_packed = self._kv_recv_packed
             linear_rank_packed = self._linear_rank_packed
-            linear_rank = getattr(self, "_linear_rank", self.transporter.tp_idx)
-            linear_world = getattr(self, "_linear_world", 0)
+            if linear_rank_packed:
+                linear_rank = self._linear_rank
+                linear_world = self._linear_world
             self._kv_recv_packed = False
             self._linear_rank_packed = False
             comm.recv(payload, src=0, stream=stream)
@@ -1108,10 +1119,11 @@ class _NcclPeer:
                 if scale_payload.data_ptr() != scale_page.data_ptr():
                     with torch.cuda.stream(stream):
                         self._scatter_kv_pack(scale_page, scale_payload)
-            unpack_rank = getattr(self.transporter, "maca_linear_unpack_rank", None)
-            if linear_rank_packed and unpack_rank is not None:
+            if linear_rank_packed:
                 with torch.cuda.stream(stream):
-                    unpack_rank(trans_task.dst_page_index, linear_rank, linear_world, payload)
+                    self.transporter.maca_linear_unpack_rank(
+                        trans_task.dst_page_index, linear_rank, linear_world, payload
+                    )
             unpack = getattr(self.transporter, "maca_linear_unpack", None)
             if (
                 is_maca()
@@ -1164,7 +1176,7 @@ class _NcclPeer:
         self._use_stream_for_init(stream)
         comm = PyNcclCommunicator(
             None,
-            self.transporter.tp_idx,
+            local_cuda_index(self.transporter.tp_idx),
             rank=int(layout["rank"]),
             world_size=int(layout["world"]),
             unique_id=unique_id,
@@ -1179,11 +1191,6 @@ class _NcclPeer:
             return self.comm
         if is_maca():
             if is_server:
-                peers, _bad = self.transporter._maca_matching_peers()
-                same_node = [name for name in peers if _maca_node_of(name) == _maca_node_of(self.peer_name)]
-                if len(same_node) > 1 and self.peer_name in same_node:
-                    self.transporter._maca_init_send_group(same_node, self._get_stream())
-                    return self.comm
                 _NcclControlStore(self.transporter, self.peer_name).set(
                     "nccl_layout", json.dumps({"world": 2, "rank": 1}).encode()
                 )
@@ -1209,7 +1216,7 @@ class _NcclPeer:
                 is_server=is_server,
                 store=_NcclControlStore(self.transporter, self.peer_name),
             )
-            self.comm = PyNcclCommunicator(group, self.transporter.tp_idx)
+            self.comm = PyNcclCommunicator(group, local_cuda_index(self.transporter.tp_idx))
             logger.info(f"Created NCCL communicator with peer {self.peer_name}")
             return self.comm
 
@@ -1221,11 +1228,17 @@ class _NcclPeer:
         self._cached_peer_tp = world
         return world
 
+    def _peer_device_id(self) -> int:
+        return self.transporter._get_remote_metadata(self.peer_name).device_id
+
     def _kv_pack_span(self, page: Tensor):
-        # 只看这一对的卡数。4 对 2、2 对 4 头的切分对不上，继续发整页。
-        if self._peer_tp() != maca_node_world_size():
-            return None
-        return maca_kv_local_span(page.shape[2] // 2, maca_node_world_size(), self.transporter.tp_idx)
+        # 卡数相同按本卡的 head 段打包。卡数不同只打包这一对重叠的那段，不再把整页先后发给两张卡。
+        heads = page.shape[2] // 2
+        my_world = maca_node_world_size()
+        if self._peer_tp() == my_world:
+            return maca_kv_local_span(heads, my_world, self.transporter.tp_idx)
+        peer_rank = self._peer_device_id()
+        return maca_kv_overlap_span(heads, my_world, self.transporter.tp_idx, self._peer_tp(), peer_rank)
 
     def _transfer_rows(self, full_page: Tensor, trans_task: PDChunckedTransTask) -> Tensor:
         token_num = trans_task.transfer_kv_num()
@@ -1253,7 +1266,14 @@ class _NcclPeer:
     def _scatter_kv_pack(self, page: Tensor, packed: Tensor) -> None:
         local = packed.shape[2] // 2
         heads = page.shape[2] // 2
-        start = self.transporter.tp_idx * local
+        if self._peer_tp() == maca_node_world_size():
+            start = self.transporter.tp_idx * local
+        else:
+            # 4 收 2 时，同一张 decode 卡会接两路 prefill。落点是对端 rank 的 head，不是本卡 rank 乘段长。
+            peer_rank = self._peer_device_id()
+            start = maca_kv_overlap_span(
+                heads, maca_node_world_size(), self.transporter.tp_idx, self._peer_tp(), peer_rank
+            )[1]
         dst = page[: packed.shape[0]]
         dst[:, :, start : start + local, :].copy_(packed[:, :, :local, :], non_blocking=True)
         dst[:, :, heads + start : heads + start + local, :].copy_(packed[:, :, local:, :], non_blocking=True)
@@ -1267,7 +1287,7 @@ class _NcclPeer:
             rank = self.transporter.tp_idx
             world = maca_node_world_size()
         else:
-            rank = int(self.transporter._get_remote_metadata(self.peer_name).device_id)
+            rank = self._peer_device_id()
             world = self._peer_tp()
         page_index = trans_task.dst_page_index if is_recv else trans_task.src_page_index
         if is_recv:
