@@ -753,36 +753,6 @@ class NcclKVTransporter:
             trans_task.error_info = error
             self.send_error_info_to_prefill_node(trans_task)
 
-    def _maca_init_send_group(self, peers: List[str], stream: torch.cuda.Stream) -> None:
-        # 一张 prefill 卡发给多张 decode 时只用一条通信器。两条 send 通信器来回切，
-        # 第二路的 ncclSend 会停在驱动里，对端的 recv 也一起停。
-        comm = getattr(self, "_maca_group_comm", None)
-        if comm is None:
-            from lightllm.distributed.pynccl_wrapper import NCCLLibrary
-
-            nccl = NCCLLibrary()
-            unique_id = nccl.ncclGetUniqueId()
-            raw = PyNcclCommunicator.unique_id_to_bytes(unique_id)
-            world = len(peers) + 1
-            for index, name in enumerate(peers):
-                store = _NcclControlStore(self, name)
-                store.set("nccl_layout", json.dumps({"world": world, "rank": index + 1}).encode())
-                store.set("nccl_uid", raw)
-                peer = self._get_peer(name)
-                peer.stream = stream
-                peer.dst_rank = index + 1
-            torch.cuda.set_stream(stream)
-            comm = PyNcclCommunicator(
-                None, local_cuda_index(self.tp_idx), rank=0, world_size=world, unique_id=unique_id
-            )
-            self._maca_group_comm = comm
-            logger.info(f"maca nccl group ready rank={self.tp_idx} world={world} peers={peers}")
-        for index, name in enumerate(peers):
-            peer = self._get_peer(name)
-            peer.stream = stream
-            peer.dst_rank = index + 1
-            peer.comm = comm
-
     def _maca_ensure_pair(self, peer_name: str, timeout: float = 120.0):
         peer = self._get_peer(peer_name)
         if peer.comm is not None:
@@ -874,46 +844,113 @@ class NcclKVTransporter:
                 time.sleep(0.05)
             return False
         chosen, rest = self._maca_match_items(taken, other_keys)
+        if not chosen:
+            self._maca_requeue_front(peer_name, rest)
+            return True
         try:
+            # 调用方已经约好这一对，并且这张卡上没有别的 nccl 在飞。
             for item in chosen:
                 self._maca_transfer_item(peer_name, item)
+            # 发送端的 event 会先报完成。这里等接收端也写完 xfer_done，再让调用方换下一个对端。
+            self._maca_barrier_pair(peer_name, epoch)
         except BaseException:
             logger.exception(f"maca nccl transfer failed peer={peer_name} epoch={epoch}")
             rest = chosen + rest
         self._maca_requeue_front(peer_name, rest)
         return True
 
-    def _maca_group_turn(self, peers: List[str], epochs: Dict[str, int]) -> None:
-        # 同一条通信器上一次只服务一路，并且要等这次发送结束再换下一路。
-        # 两路同时在飞，或者某一路把线程堵住 120 秒，另一路的 recv 就永远对不上。
-        if any(self._maca_inflight(name) for name in peers):
-            return
-        count = len(peers)
-        start = getattr(self, "_group_rr", 0) % count
-        for offset in range(count):
-            name = peers[(start + offset) % count]
+    def _maca_barrier_pair(self, peer_name: str, epoch: int) -> None:
+        # 本卡这条 stream 上的收发先结束，再写自己的标记、等对方的标记。
+        # 标记走控制面，不在等待期间再进另一条 world=2。
+        peer = self._get_peer(peer_name)
+        peer._get_stream().synchronize()
+        done = str(epoch).encode()
+        store = _NcclControlStore(self, peer_name)
+        store.set("xfer_done", done)
+        announced = time.time()
+        while True:
+            if store.posted("xfer_done"):
+                got = store.get("xfer_done", timeout=0.05, pop=False)
+                if got == done:
+                    return
+            now = time.time()
+            if now - announced > 30:
+                logger.info(
+                    f"maca nccl wait peer done peer={peer_name} epoch={epoch} rank={self.tp_idx}"
+                )
+                announced = now
+            time.sleep(0.002)
+
+    def _maca_set_reserve(self, peer_name: str, value: bytes) -> None:
+        _NcclControlStore(self, peer_name).set("reserve", value)
+
+    def _maca_clear_reserve(self, peer_name: str) -> None:
+        try:
+            self._maca_set_reserve(peer_name, b"")
+        except BaseException:
+            logger.exception(f"maca nccl clear reserve failed peer={peer_name}")
+
+    def _maca_peer_reserved_me(self, peer_name: str) -> bool:
+        store = _NcclControlStore(self, peer_name)
+        if not store.posted("reserve"):
+            return False
+        return store.get("reserve", timeout=0.01, pop=False) == b"go"
+
+    def _maca_acquire_peer(self, peers: List[str], epochs: Dict[str, int]) -> Optional[str]:
+        # 两边都写着 reserve=go 才返回。没对上就清掉自己的标记，不进 ncclSend / ncclRecv。
+        candidates = []
+        for name in peers:
             epoch = epochs.get(name, 0)
             if self._maca_queue_depth(name) == 0 and not self._maca_peer_posted(name, epoch):
                 continue
-            if self._maca_one_peer_step(name, epoch, timeout=5.0):
-                epochs[name] = epoch + 1
-            self._group_rr = (start + offset + 1) % count
-            return
+            candidates.append(name)
+        if not candidates:
+            return None
+        published: Optional[str] = None
 
-    def _maca_pair_loop(self, peer_name: str) -> None:
-        # 和 CUDA 一样：每个对端节点一条线程、一条 world=2 通信器。
-        # 不和别的节点共用线程，就不会在两条通信器之间来回切。
-        torch.cuda.set_device(local_cuda_index(self.tp_idx))
-        epoch = 0
-        while True:
-            if self._maca_one_peer_step(peer_name, epoch, timeout=120.0):
-                epoch += 1
-            else:
-                time.sleep(0.01)
+        def publish(name: str) -> None:
+            nonlocal published
+            if published == name:
+                return
+            if published is not None:
+                self._maca_set_reserve(published, b"")
+            self._maca_set_reserve(name, b"go")
+            published = name
+
+        for name in candidates:
+            if not self._maca_peer_reserved_me(name):
+                continue
+            publish(name)
+            if self._maca_peer_reserved_me(name):
+                return name
+        current = candidates[0]
+        publish(current)
+        deadline = time.time() + 0.2
+        while time.time() < deadline:
+            if self._maca_peer_reserved_me(current):
+                return current
+            switched = False
+            for name in candidates:
+                if name == current or not self._maca_peer_reserved_me(name):
+                    continue
+                current = name
+                publish(current)
+                deadline = time.time() + 0.2
+                switched = True
+                break
+            if not switched:
+                time.sleep(0.002)
+        if published is not None:
+            self._maca_set_reserve(published, b"")
+        return None
 
     def _maca_nccl_loop(self):
+        # 一张卡一条线程。约上谁就跟谁把这一轮做完，event 没结束不换人。
+        # 键交换超时也不换人：对端还能读到已经写下的 key，中途去发另一路会再次把 recv 挂住。
         torch.cuda.set_device(local_cuda_index(self.tp_idx))
-        pair_threads: Dict[str, threading.Thread] = {}
+        epochs: Dict[str, int] = {}
+        focus: Optional[str] = None
+        focus_published = 0.0
         last_log = 0.0
         while True:
             try:
@@ -927,6 +964,39 @@ class NcclKVTransporter:
                     self._maca_reject_peer(peer_name, error)
                 except BaseException:
                     logger.exception(f"maca nccl reject peer failed peer={peer_name}")
+            if focus is not None and focus not in peers:
+                self._maca_clear_reserve(focus)
+                focus = None
+            elif focus is not None and self._maca_inflight(focus):
+                time.sleep(0.001)
+                continue
+            elif focus is not None:
+                epoch = epochs.get(focus, 0)
+                pending = self._maca_queue_depth(focus) > 0 or self._maca_peer_posted(focus, epoch)
+                if not pending:
+                    self._maca_clear_reserve(focus)
+                    focus = None
+                else:
+                    if not self._maca_peer_reserved_me(focus):
+                        now = time.time()
+                        if now - focus_published > 0.2:
+                            try:
+                                self._maca_set_reserve(focus, b"go")
+                                focus_published = now
+                            except BaseException:
+                                logger.exception(f"maca nccl reserve failed peer={focus}")
+                                time.sleep(0.05)
+                                continue
+                        time.sleep(0.002)
+                        continue
+                    logger.info(
+                        f"maca nccl turn peer={focus} epoch={epoch} rank={self.tp_idx}"
+                    )
+                    if self._maca_one_peer_step(focus, epoch, timeout=10.0):
+                        epochs[focus] = epoch + 1
+                    else:
+                        time.sleep(0.01)
+                    continue
             if not peers:
                 if bad_peers:
                     time.sleep(0.05)
@@ -937,24 +1007,20 @@ class NcclKVTransporter:
                     last_log = now
                 time.sleep(0.01)
                 continue
-            by_node: Dict[str, List[str]] = {}
-            for name in peers:
-                by_node.setdefault(_maca_node_of(name), []).append(name)
-            for names in by_node.values():
-                # 每张对端卡一条线程、一条 world=2 通信器。
-                # 3 人组会让 prefill 进程去访问 decode 的设备号，TP=2 的进程没有设备 2。
-                for name in names:
-                    if name in pair_threads:
-                        continue
-                    worker = threading.Thread(
-                        target=self._maca_pair_loop,
-                        args=(name,),
-                        name=f"maca_nccl_{self.tp_idx}_{name[-6:]}",
-                        daemon=True,
-                    )
-                    worker.start()
-                    pair_threads[name] = worker
-            time.sleep(0.01)
+            if any(self._maca_inflight(name) for name in peers):
+                time.sleep(0.001)
+                continue
+            try:
+                focus = self._maca_acquire_peer(peers, epochs)
+            except BaseException:
+                logger.exception("maca nccl reserve failed")
+                focus = None
+                time.sleep(0.05)
+                continue
+            if focus is not None:
+                focus_published = time.time()
+            else:
+                time.sleep(0.002)
 
 
 @dataclass

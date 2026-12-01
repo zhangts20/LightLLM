@@ -141,7 +141,7 @@ class _DecodeTransModule:
             page_num=self.args.pd_kv_page_num, page_size=self.args.pd_kv_page_size
         )
         # 跑在 model rank 里时由调用方传入 priority=0 的 stream。独立进程仍用原来的高优先级 stream。
-        self.copy_cuda_stream = copy_stream if copy_stream is not None else torch.cuda.Stream(priority=-1)
+        self.copy_cuda_stream = copy_stream if copy_stream is not None else torch.cuda.current_stream()
         self.transporter = create_kv_transporter(
             args=self.args,
             node_id=self.args.pd_node_id,
