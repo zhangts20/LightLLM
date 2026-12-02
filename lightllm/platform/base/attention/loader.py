@@ -11,6 +11,7 @@ _BUILTIN_ATT_DIRS: tuple[str, ...] = (
     "nsa",
     "paged_fa3",
     "triton",
+    "mlu",
 )
 
 

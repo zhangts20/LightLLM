@@ -12,15 +12,6 @@ from lightllm.utils.maca_utils import MACA_RUNTIME_VERSION_3_8, get_maca_runtime
 logger = init_logger(__name__)
 
 
-def maybe_patch_mc_host_register_gpu_free_check(mc) -> None:
-    version = get_maca_runtime_version(mc)
-    if version is not None and version >= MACA_RUNTIME_VERSION_3_8:
-        logger.info("skip mcHostRegister gpu-free check patch for MACA runtime version %s", version)
-        return
-
-    patch_mc_host_register_gpu_free_check()
-
-
 # 单次注册段长，单位 GB，默认 16。MACA 3.1.0.14 还会要求空闲显存大于这段长度，
 # 各进程在第一次 mcHostRegister 前把这道比较跳过。主机 MemFree * 0.8 的检查保留。
 MACA_HOST_REGISTER_LIMIT_BYTES = int(os.getenv("MACA_HOST_REGISTER_LIMIT_GB", 16)) * 1024 * 1024 * 1024
@@ -32,7 +23,7 @@ _maca_patch_lock = threading.Lock()
 
 
 def patch_mc_host_register_gpu_free_check(soname: str = "libmcruntime.so") -> int:
-    """ 跳过本进程 mcHostRegister 里「空闲显存必须大于注册长度」的比较。 """
+    """跳过本进程 mcHostRegister 里「空闲显存必须大于注册长度」的比较。"""
     with _maca_patch_lock:
         regions = []
         with open("/proc/self/maps") as f:
@@ -184,35 +175,51 @@ def _metax_ops() -> HostRegisterOps:
     class MacaHostRegisterOps(HostRegisterOps):
 
         def __init__(self):
-            mc = ctypes.CDLL(os.path.join(os.getenv("MACA_PATH", "/opt/maca"), "lib/libmcruntime.so"))
-            mc.mcHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
-            mc.mcHostRegister.restype = ctypes.c_int
-            mc.mcHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int]
-            mc.mcHostGetDevicePointer.restype = ctypes.c_int
+            root = os.getenv("MACA_PATH", "/opt/maca")
+            mc = ctypes.CDLL(os.path.join(root, "lib/libmcruntime.so"))
+            version = get_maca_runtime_version(mc)
+            self.whole_region = version is not None and version >= MACA_RUNTIME_VERSION_3_8
+            compatibility_library = os.path.join(root, "lib64/libsymbol_cu.so")
+            if not os.path.isfile(compatibility_library):
+                compatibility_library = os.path.join(root, "lib/libsymbol_cu.so")
+            if self.whole_region and os.path.isfile(compatibility_library):
+                mc = ctypes.CDLL(compatibility_library)
+                prefix = "cuda"
+            else:
+                prefix = "mc"
+            self._register = getattr(mc, prefix + "HostRegister")
+            self._register.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+            self._register.restype = ctypes.c_int
+            self._get_pointer = getattr(mc, prefix + "HostGetDevicePointer")
+            self._get_pointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int]
+            self._get_pointer.restype = ctypes.c_int
             self.mc = mc
             self.flag = 3
             self.device_id = get_current_device_id()
             torch.cuda.set_device(self.device_id)
-            maybe_patch_mc_host_register_gpu_free_check(self.mc)
+            if not self.whole_region:
+                patch_mc_host_register_gpu_free_check()
 
         def registration_chunk_bytes(self, size: int) -> int:
-            # 段长由 MACA_HOST_REGISTER_LIMIT_GB 控制，分段后的设备地址不连续。
+            # MACA 3.8 maps a whole registration; splitting it can alias windows.
+            if self.whole_region:
+                return size
             return min(size, MACA_HOST_REGISTER_LIMIT_BYTES)
 
         def host_register_mappings_are_contiguous(self) -> bool:
-            return False
+            return self.whole_region
 
         def register_segment(self, shm_ptr: int, offset: int, seg_len: int) -> None:
             torch.cuda.set_device(self.device_id)
             ptr = ctypes.c_void_p(shm_ptr + offset)
-            r = self.mc.mcHostRegister(ptr, ctypes.c_size_t(seg_len), self.flag)
+            r = self._register(ptr, ctypes.c_size_t(seg_len), self.flag)
             if r != 0:
                 raise Exception(f"mcHostRegister failed with error code {r}, prefer to use hugetlb")
 
         def get_device_ptr(self, shm_ptr: int) -> int:
             device_ptr = ctypes.c_void_p()
             host_ptr = ctypes.c_void_p(shm_ptr)
-            res = self.mc.mcHostGetDevicePointer(ctypes.byref(device_ptr), host_ptr, 0)
+            res = self._get_pointer(ctypes.byref(device_ptr), host_ptr, 0)
             if res != 0:
                 raise Exception(f"mcHostGetDevicePointer failed with error code {res}")
             logger.info(

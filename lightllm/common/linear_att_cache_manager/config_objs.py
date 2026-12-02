@@ -180,6 +180,7 @@ class LinearAttCacheConfig:
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
+            "minicpmv4_6",
         ]
         llm_config = model_cfg.get("text_config", model_cfg)
         if model_type == "sensenova_loop":
