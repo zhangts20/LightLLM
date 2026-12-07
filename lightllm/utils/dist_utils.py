@@ -1,5 +1,6 @@
 import torch.distributed as dist
 import os
+from contextlib import contextmanager
 import torch
 import requests
 from lightllm.platform import get_backend
@@ -227,6 +228,7 @@ def get_current_rank_in_dp():
 def pin_rank_visible_gpu(rank_in_node: int) -> None:
     # 每个 rank 只留自己那张卡，进程里的设备号就是 0。
     # KV 的 NCCL 会按对端设备号在本进程里查设备。prefill 只有 0、1 时，decode 的 2 号卡会报 Invalid deviceId。
+    # 这里只收模型 rank。Maca IPC 的打开方是传输进程，设备列表在 maca_ipc_visible_devices 里补。
     if os.environ.get("LIGHTLLM_ONE_VISIBLE_GPU") == "1":
         return
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
@@ -246,6 +248,76 @@ def local_cuda_index(logical_rank: int) -> int:
     if os.environ.get("LIGHTLLM_ONE_VISIBLE_GPU") == "1":
         return 0
     return logical_rank
+
+
+def _visible_device_ids() -> list:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if not raw.strip():
+        raw = os.environ.get("MACA_VISIBLE_DEVICES", "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _physical_maca_gpu_ids() -> list:
+    # mx-smi 的 GPU# 就是 mxSmlGetDeviceCount() 的 0..count-1。
+    # device.gpuId 是另一套编号，不能拿来填 CUDA_VISIBLE_DEVICES。
+    try:
+        from pymxsml import mxSmlGetDeviceCount, mxSmlInit
+
+        mxSmlInit()
+        ids = [str(i) for i in range(mxSmlGetDeviceCount())]
+        if ids:
+            return ids
+    except Exception:
+        pass
+    return _physical_maca_gpu_ids_from_smi()
+
+
+def _physical_maca_gpu_ids_from_smi() -> list:
+    import subprocess
+
+    try:
+        out = subprocess.check_output(["mx-smi", "-L"], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        return []
+    ids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("GPU#"):
+            continue
+        num = line.split()[0].split("#", 1)[-1]
+        if num.isdigit():
+            ids.append(num)
+    return ids
+
+
+@contextmanager
+def maca_ipc_visible_devices():
+    # 传输进程要 mcIpcOpenMemHandle 对端显存。对端卡不在本进程设备列表里时，
+    # 运行时返回 invalid device pointer。模型 rank 仍由 pin_rank_visible_gpu 收成一张卡。
+    # spawn 复制的是 start() 当时的环境，所以在创建传输进程前改，子进程 import torch 时已经能看见。
+    # 原来的卡留在列表前面，set_device 用的逻辑号不变，也不会在对端卡上建 context。
+    saved = {
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "MACA_VISIBLE_DEVICES": os.environ.get("MACA_VISIBLE_DEVICES"),
+    }
+    widened = None
+    protocol = os.environ.get("MOONCAKE_INITIALIZE_PROTOCOL", "").strip().lower()
+    if protocol == "maca":
+        current = _visible_device_ids()
+        if current:
+            extra = [gpu for gpu in _physical_maca_gpu_ids() if gpu not in current]
+            if extra:
+                widened = ",".join(current + extra)
+                os.environ["CUDA_VISIBLE_DEVICES"] = widened
+                os.environ["MACA_VISIBLE_DEVICES"] = widened
+    try:
+        yield widened
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def set_current_device_id(device_id: int):
@@ -282,6 +354,12 @@ def dist_barrier(group=None, async_op: bool = False):
 
 
 def create_new_group_for_current_dp(backend):
+    # dp=1 时这个组和默认进程组是同一批 rank。再 new_group 一个 NCCL 组，
+    # world size 为 2 时第一次集合通信会在 MCCL 里建环失败
+    # （ring 0 does not loop back）。默认组在 init 时带了 device_id，同样的通信是通的。
+    backend_name = getattr(backend, "value", backend)
+    if get_dp_size() == 1 and str(backend_name).lower() == "nccl":
+        return dist.group.WORLD
     ans_group = None
     for iter_dp_rank in range(get_dp_size()):
         ranks = list(i + iter_dp_rank * get_dp_world_size() for i in range(get_dp_world_size()))

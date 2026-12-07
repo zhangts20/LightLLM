@@ -218,8 +218,10 @@ class ModeBackend:
         self.node_nccl_group = create_new_group_for_current_node(self.backend_runtime.dist_backend)
         # 沐曦 PD 上各卡空闲 token 取最小值。非该路径保持 None，调度时直接用本卡数值。
         self._maca_can_alloc_tensor = None
+        self._maca_pd_inflight_tensor = None
         if self.is_pd_mode and is_maca() and self.node_world_size > 1:
             self._maca_can_alloc_tensor = torch.zeros((1,), dtype=torch.int64, device=device)
+            self._maca_pd_inflight_tensor = torch.zeros((1,), dtype=torch.int32, device=device)
 
         # 用于在多节点tp模式下协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
         if self.is_multinode_tp:
@@ -502,6 +504,16 @@ class ModeBackend:
             self._read_reqs_buffer_and_init_reqs()
         if flags & 2:
             self._read_pd_trans_io_buffer_and_update_req_status()
+
+    def _maca_sync_pd_inflight(self, local: bool) -> bool:
+        # 页还在搬的时候下一块 prefill 的 gemm 会把 mcblas context 打崩。
+        # 各卡一起等，避免一张卡已经开算、另一张还在 PASS，集合通信对不齐。
+        tensor = self._maca_pd_inflight_tensor
+        if tensor is None:
+            return local
+        tensor.fill_(1 if local else 0)
+        all_reduce(tensor, op=dist.ReduceOp.MAX, group=self.node_nccl_group, async_op=False)
+        return tensor.item() != 0
 
     def _maca_pd_sync_can_alloc(self, can_alloc_token_num: int) -> int:
         # 两张卡各自的空闲 token 数差一点时，一张卡会把请求放进本步，另一张会暂停。

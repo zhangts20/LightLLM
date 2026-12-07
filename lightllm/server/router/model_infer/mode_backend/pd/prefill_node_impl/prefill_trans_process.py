@@ -14,9 +14,12 @@ from lightllm.server.pd_io_struct import PDAbortReq, PDChunckedTransTask
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.server.core.objs import StartArgs
 from ..kv_transporter import create_kv_transporter
+from ..maca_move_export import alloc_separate_move_buffer, use_separate_move_buffer, start_maca_move_export
+from lightllm.utils.net_utils import get_hostname_ip
 from lightllm.utils.error_utils import log_exception
+from lightllm.platform import get_backend
 from lightllm.utils.device_utils import is_maca
-from lightllm.utils.dist_utils import local_cuda_index
+from lightllm.utils.dist_utils import local_cuda_index, maca_ipc_visible_devices
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.process_check import install_fatal_thread_excepthook, start_parent_check_thread
 
@@ -31,10 +34,11 @@ def start_prefill_trans_process(
     task_out_queue: mp.Queue,
     up_status_in_queue: Optional[mp.SimpleQueue] = None,
 ):
-    proc = mp.Process(target=_init_env, args=(args, device_id, task_in_queue, task_out_queue))
-    proc.start()
+    with maca_ipc_visible_devices() as visible:
+        proc = mp.Process(target=_init_env, args=(args, device_id, task_in_queue, task_out_queue))
+        proc.start()
     assert proc.is_alive()
-    logger.info(f"prefill trans kv process for device: {device_id} started!")
+    logger.info(f"prefill trans kv process for device: {device_id} started, maca ipc devices: {visible}")
     return proc
 
 
@@ -52,6 +56,8 @@ def _init_env(
 
     # prefill source-side page copy and UCX progress are on the request critical path.
     os.environ["CUDA_MPS_CLIENT_PRIORITY"] = "0"
+    # 必须在 set_device 之前拉起。这个进程随后会导入小页 KV，再在这里分配的 buffer 就无法被对端打开。
+    export_slot = start_maca_move_export() if use_separate_move_buffer(args.pd_trans_mode) else None
 
     torch.backends.cudnn.enabled = False
     setproctitle.setproctitle(f"lightllm::{get_unique_server_name()}::prefill_trans:Device{device_id}")
@@ -67,6 +73,12 @@ def _init_env(
         mem_managers: List[MemoryManager] = [
             MemoryManager.loads_from_shm(rank_in_node=rank) for rank in range(node_world_size)
         ]
+        # 每个 rank 被 pin 成只看见一张卡，序列化出去的 target_device 都是 cuda:0。
+        # 这个进程能看见节点上的全部卡，并且已经 set_device 到自己的卡。
+        # 页缓冲和 mem_indexes 按 pickled 的 cuda:0 分配时，Triton 在当前卡上会把它当成 CPU 指针。
+        current_device = get_backend().runtime.target_device()
+        for mem in mem_managers:
+            mem.target_device = current_device
 
         task_out_queue.put("get_mem_managers_ok")
 
@@ -76,6 +88,7 @@ def _init_env(
             task_in_queue=task_in_queue,
             task_out_queue=task_out_queue,
             mem_managers=mem_managers,
+            export_slot=export_slot,
         )
         assert manager is not None
         task_out_queue.put("module_ready")
@@ -101,6 +114,7 @@ class _PrefillTransModule:
         task_out_queue: mp.Queue,
         mem_managers: List[MemoryManager],
         copy_stream: Optional[torch.cuda.Stream] = None,
+        export_slot=None,
     ) -> None:
         self.args = args
         self.dp_world_size = self.args.tp // self.args.dp
@@ -110,9 +124,20 @@ class _PrefillTransModule:
         self.mem_managers = mem_managers
 
         cur_mem_manager: MemoryManager = self.mem_managers[device_id]
-        kv_move_buffer = cur_mem_manager.alloc_paged_kv_move_buffer(
-            page_num=self.args.pd_kv_page_num, page_size=self.args.pd_kv_page_size
-        )
+        if use_separate_move_buffer(self.args.pd_trans_mode):
+            kv_move_buffer, maca_export = alloc_separate_move_buffer(
+                cur_mem_manager,
+                page_num=self.args.pd_kv_page_num,
+                page_size=self.args.pd_kv_page_size,
+                device_index=local_cuda_index(device_id),
+                host_ip=get_hostname_ip() or self.args.host,
+                export_slot=export_slot,
+            )
+        else:
+            kv_move_buffer = cur_mem_manager.alloc_paged_kv_move_buffer(
+                page_num=self.args.pd_kv_page_num, page_size=self.args.pd_kv_page_size
+            )
+            maca_export = None
         # 跑在 model rank 里时由调用方传入 priority=0 的 stream。独立进程仍用原来的高优先级 stream。
         self.copy_cuda_stream = copy_stream if copy_stream is not None else torch.cuda.current_stream()
         self.transporter = create_kv_transporter(
@@ -120,6 +145,7 @@ class _PrefillTransModule:
             node_id=self.args.pd_node_id,
             tp_idx=device_id,
             kv_move_buffer=kv_move_buffer,
+            maca_export=maca_export,
         )
         from lightllm.common.kv_cache_mem_manager.qwen3next_mem_manager import attach_maca_linear_pack
 

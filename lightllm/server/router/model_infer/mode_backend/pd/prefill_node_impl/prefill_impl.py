@@ -77,6 +77,15 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
         """
         ans_list: List[InferReq] = []
         ready_decode_ids = self._maca_sync_decode_ready_req_ids(req_ids) if is_maca() else None
+        inflight = False
+        if is_maca():
+            local_inflight = False
+            for request_id in req_ids:
+                pending = g_infer_context.requests_mapping[request_id]
+                if pending.pd_task_num != (pending.pd_task_failed_num + pending.pd_task_success_num):
+                    local_inflight = True
+                    break
+            inflight = self._maca_sync_pd_inflight(local_inflight)
         for request_id in req_ids:
             req_obj: InferReq = g_infer_context.requests_mapping[request_id]
 
@@ -106,19 +115,10 @@ class PDChunkedPrefillForPrefillNode(ChunkedPrefillBackend):
                     self._maca_publish_held_token(req_obj)
                 self._maca_run_trans_builder(req_obj)
 
-            prefill_finished = req_obj.shm_req.input_len <= req_obj.cur_kv_len
-            if prefill_finished:
-                # 等待所有传输任务都已经完成。
-                if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
-                    ans_list.append(req_obj)
-            else:
-                if req_obj.infer_aborted:
-                    if req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num):
-                        ans_list.append(req_obj)
-                    else:
-                        continue
-                else:
-                    ans_list.append(req_obj)
+            # 本卡或别的卡还有页在搬时，先不要进入下一块 gemm。
+            tasks_done = req_obj.pd_task_num == (req_obj.pd_task_failed_num + req_obj.pd_task_success_num)
+            if tasks_done and not inflight:
+                ans_list.append(req_obj)
         return ans_list
 
     def _prefill_chuncked_handle_func(

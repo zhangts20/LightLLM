@@ -10,7 +10,7 @@ _NCCL_CONTROL_PORT_MIN = 30000
 _NCCL_CONTROL_PORT_MAX = 40000
 
 
-def create_kv_transporter(args: StartArgs, node_id: int, tp_idx: int, kv_move_buffer: Tensor):
+def create_kv_transporter(args: StartArgs, node_id: int, tp_idx: int, kv_move_buffer: Tensor, maca_export=None):
     backend = args.pd_trans_mode
     if backend == "nixl":
         from .nixl_kv_transporter import NixlKVTransporter
@@ -50,6 +50,7 @@ def create_kv_transporter(args: StartArgs, node_id: int, tp_idx: int, kv_move_bu
             host_ip=get_hostname_ip() or args.host,
             control_port_min=port_min,
             control_port_max=port_max,
+            maca_export=maca_export,
         )
 
     raise ValueError(f"unsupported pd_trans_mode={backend}")
