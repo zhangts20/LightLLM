@@ -225,6 +225,7 @@ def get_current_rank_in_dp():
     return int(get_environ("LIGHTLLM_CURRENT_RANK_IN_DP"))
 
 
+# TODO: 不需要这个函数
 def pin_rank_visible_gpu(rank_in_node: int) -> None:
     # 每个 rank 只留自己那张卡，进程里的设备号就是 0。
     # KV 的 NCCL 会按对端设备号在本进程里查设备。prefill 只有 0、1 时，decode 的 2 号卡会报 Invalid deviceId。
@@ -241,6 +242,9 @@ def pin_rank_visible_gpu(rank_in_node: int) -> None:
     # torch 的 device_count 先看 MACA_VISIBLE_DEVICES。spawn 的 fork 会在它为空时
     # 填回父进程最初的卡列表，子进程就会按两张卡初始化、实际只有一张。
     os.environ["MACA_VISIBLE_DEVICES"] = chosen
+    # Moore Threads 按 MUSA_VISIBLE_DEVICES 裁设备。只改 CUDA_VISIBLE_DEVICES 时，
+    # 每个 rank 仍看到全部卡，又被要求使用本地 0 号，集合通信会挤在同一张物理卡上。
+    os.environ["MUSA_VISIBLE_DEVICES"] = chosen
     os.environ["LIGHTLLM_ONE_VISIBLE_GPU"] = "1"
 
 

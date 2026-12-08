@@ -38,6 +38,8 @@ def autotune(
     run_key_func: Callable,
     run_key_distance_func: Callable = lambda run_key, config_key: abs(int(run_key) - int(config_key)),
     mutates_args: List[str] = [],
+    benchmark_repeats: int = 3,
+    benchmark_retries: int = 3,
 ):
     """Decorator that constructs and returns an Autotuner wrapper for a Triton kernel.
 
@@ -72,6 +74,8 @@ def autotune(
             run_key_func=run_key_func,
             run_key_distance_func=run_key_distance_func,
             mutates_args=mutates_args,
+            benchmark_repeats=benchmark_repeats,
+            benchmark_retries=benchmark_retries,
         )
 
     return decorator
@@ -103,6 +107,8 @@ class Autotuner:
         run_key_func: Callable,
         run_key_distance_func: Callable = lambda run_key, config_key: abs(int(run_key) - int(config_key)),
         mutates_args: List[str] = [],
+        benchmark_repeats: int = 3,
+        benchmark_retries: int = 3,
     ):
         self.configs_gen_func = configs_gen_func
         self.kernel_name = kernel_name
@@ -123,6 +129,8 @@ class Autotuner:
         ]
         self._run_key_func_param_names = [name for name, _ in inspect.signature(self.run_key_func).parameters.items()]
         self.mutates_args = mutates_args
+        self.benchmark_repeats = benchmark_repeats
+        self.benchmark_retries = benchmark_retries
         self._platform_backend = None
 
         assert get_triton_autotune_level() in [
@@ -333,7 +341,12 @@ class Autotuner:
         for i, config in enum_configs:
             kwargs_with_config = kwargs.copy()
             kwargs_with_config["run_config"] = config
-            run_time = self._bench(*args, **kwargs_with_config)
+            run_time = self._bench(
+                *args,
+                n_repeat=self.benchmark_repeats,
+                n_retries=self.benchmark_retries,
+                **kwargs_with_config,
+            )
             if run_time < best_time:
                 best_time = run_time
                 best_config = config

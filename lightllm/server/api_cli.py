@@ -198,6 +198,8 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "qwen",
             "deepseekv31",
             "deepseekv32",
+            "deepseekv4",
+            "deepseekv41",
             "glm47",
             "kimi_k2",
             "qwen3_coder",

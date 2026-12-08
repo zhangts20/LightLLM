@@ -1,0 +1,94 @@
+"""Bounded attention 页池的存储分配策略。"""
+
+from __future__ import annotations
+
+from math import prod
+
+import torch
+
+from lightllm.utils.cuda_host_memory import register_cpu_tensor_storage
+from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.log_utils import init_logger
+
+
+logger = init_logger(__name__)
+
+# ========================================================================
+# 一、页池分配：普通存储或 DP fetch 所需的共享 pinned 存储
+# ========================================================================
+
+
+def create_page_pool_tensor(
+    size: tuple[int, ...],
+    dtype: torch.dtype,
+    device: str | torch.device | int = "cpu",
+    pin_memory: bool = True,
+) -> torch.Tensor:
+    """按 DP fetch 开关创建页池 Tensor，保留调用方指定的设备及 pin_memory 行为。
+
+    CPU 页池在启用 DP fetch 时直接使用共享 Storage，避免普通 pinned Tensor
+    经 Queue 导出时重新分配共享存储、复制整块页池，并丢失原地址的 CUDA 注册。
+    接收进程仍需为自己的共享映射地址注册 CUDA；注册状态不随 Tensor 传递。
+    """
+    device = torch.device(device)
+    pin_memory = pin_memory and device.type == "cpu"
+    shared = device.type == "cpu" and get_env_start_args().enable_dp_prompt_cache_fetch
+    nbytes = prod(size) * dtype.itemsize
+
+    # 阶段一：未启用 DP fetch 时沿用 torch 分配；GPU 页池也保持原设备分配方式。
+    if not shared:
+        tensor = torch.empty(
+            size=size,
+            dtype=dtype,
+            device=device,
+            pin_memory=pin_memory,
+        )
+        reason = "GPU device allocation" if device.type != "cpu" else "DP prompt cache fetch disabled"
+        logger.info(
+            f"Allocated bounded attention page pool: shape={size}, dtype={dtype}, bytes={nbytes}, "
+            f"device={device}, shared=False, pin_memory={pin_memory}, allocator=torch.empty, reason={reason}"
+        )
+        return tensor
+
+    # 阶段二：直接申请共享字节存储，再绑定无数据区的 Tensor，不经过 share_memory_ 的整块复制。
+    # _new_shared 是 PyTorch 私有入口，集中在此使用，便于版本升级时验证或替换。
+    storage = torch.UntypedStorage._new_shared(nbytes, device="cpu")
+    tensor = torch.empty(size=(0,), dtype=dtype, device="cpu").set_(
+        source=storage,
+        storage_offset=0,
+        size=size,
+    )
+
+    # 阶段三：在当前进程原地注册；Portable | Mapped 允许 CUDA 异步搬运及设备映射。
+    # 不调用 tensor.pin_memory()，否则会另建私有 pinned 存储，破坏共享关系。
+    # 空页池没有数据，无需注册；显式 pin_memory=False 时仅创建共享 CPU 存储。
+    if pin_memory:
+        register_page_pool_tensor(tensor=tensor)
+    logger.info(
+        f"Allocated bounded attention page pool: shape={size}, dtype={dtype}, bytes={nbytes}, "
+        f"device=cpu, shared=True, pin_memory={pin_memory}, reason=DP prompt cache fetch; "
+        "direct shared allocation avoids a full pool copy during IPC export"
+    )
+    return tensor
+
+
+# ========================================================================
+# 二、本进程注册：首次创建和跨进程接收复用同一入口
+# ========================================================================
+
+
+def register_page_pool_tensor(tensor: torch.Tensor) -> None:
+    """将共享 CPU 存储注册到当前进程，已 pinned、空存储或 GPU Tensor 无需处理。
+
+    接收端必须先选定自己的 CUDA device。按整个 Storage 注册，避免多个视图重复注册
+    重叠区间；注册和注销信息只保存在本进程，不依赖发送方的对象属性或默认 GPU。
+    """
+    if tensor.device.type != "cpu" or tensor.numel() == 0 or tensor.is_pinned():
+        return
+    assert tensor.is_shared(), "page pool registration requires shared CPU storage"
+    register_cpu_tensor_storage(tensor)
+    logger.info(
+        f"Registered shared bounded attention page pool: bytes={tensor.untyped_storage().nbytes()}, "
+        f"cuda_device={torch.cuda.current_device()}, "
+        "flags=Portable|Mapped; registration applies to this process's mapping"
+    )

@@ -198,6 +198,7 @@ class ModeBackend:
             radix_cache=self.radix_cache,
             shm_req_manager=self.shm_req_manager,
             vocab_size=self.model.vocab_size,
+            token_lookback_depth=getattr(self.model, "token_lookback_depth", 0),
         )
 
         device = self.backend_runtime.target_device()

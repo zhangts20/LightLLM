@@ -476,6 +476,8 @@ def has_vision_module(model_path: str) -> bool:
             return True
         elif model_type == "internvl_chat":
             return True
+        elif model_type == "deepseek_v41":
+            return (model_cfg.get("vision_config") or {}).get("num_hidden_layers", 0) > 0
         elif model_type == "gemma3":
             return True
         elif model_type == "gemma4":
@@ -588,6 +590,12 @@ def get_tool_call_parser_for_model(model_path: str) -> Optional[str]:
     # DeepSeek V32
     if model_type == "deepseek_v32":
         return "deepseekv32"
+
+    # DeepSeek V4
+    if model_type == "deepseek_v41":
+        return "deepseekv41"
+    if model_type == "deepseek_v4":
+        return "deepseekv4"
 
     return None
 

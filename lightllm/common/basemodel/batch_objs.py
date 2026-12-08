@@ -1,5 +1,5 @@
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 import torch
@@ -57,6 +57,10 @@ class ModelInput:
     # mtp_draft_input_hiddens 用于模型 mtp 模式下
     # 的 draft 模型的输入
     mtp_draft_input_hiddens: Optional[torch.Tensor] = None
+
+    # DeepSeek V4.1 Engram：(request slot, position, token id)。
+    # 只带本次 KV 绑定里、第一个新 token 之前已经缓存的前缀尾巴。
+    token_lookback: list[tuple[int, int, int]] = field(default_factory=list)
 
     def to_device(self, device: torch.device):
         self.check_input()
@@ -195,6 +199,14 @@ class ModelMtpOutputCollector:
         if collector.spec_hidden is not None:
             collector.spec_hidden = collector.spec_hidden[:origin_handle_token_num]
         return collector
+
+
+@dataclass
+class PostLayerOutput:
+    """输出层 logits，以及可选的候选列到 token ID 的映射。"""
+
+    logits: torch.Tensor
+    logits_token_ids: Optional[torch.Tensor] = None
 
 
 @dataclass

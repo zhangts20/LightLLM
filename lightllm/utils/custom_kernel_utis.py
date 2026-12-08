@@ -1,9 +1,23 @@
 import torch
 import triton
 import triton.language as tl
+from functools import lru_cache
 from typing import List
 
 from lightllm.platform import get_backend
+
+
+@lru_cache(maxsize=None)
+def get_pdl_launch_kwargs(device):
+    """按设备能力同时启用 Triton kernel 的 PDL 分支和依赖启动。"""
+    enabled = False
+    # Hopper PDL is a CUDA capability. MUSA builds are not linked with CUDA.
+    if torch.version.hip is None and torch.cuda.is_available():
+        try:
+            enabled = torch.cuda.get_device_capability(device)[0] >= 9
+        except Exception:
+            enabled = False
+    return {"USE_PDL": True, "launch_pdl": True} if enabled else {"USE_PDL": False}
 
 
 def custom_cat(tensors):

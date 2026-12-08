@@ -50,6 +50,8 @@ class InferStateInfo:
         self.is_prefill: bool = None
 
         self.mem_manager: MemoryManager = None
+        self.att_state_manager = None
+        self.att_state_role: str = "main"
         self.req_manager: ReqManager = None
 
         self.mem_index: torch.Tensor = None

@@ -7,7 +7,7 @@ import pickle
 
 from sortedcontainers import SortedDict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Dict, Tuple, Optional, Callable, Any, Union
+from typing import TYPE_CHECKING, List, Dict, Tuple, Optional, Callable, Any, Union, Sequence
 from lightllm.common.req_manager import ReqManager, ReqManagerForMamba
 from lightllm.utils.infer_utils import mark_start, mark_end
 from lightllm.platform import get_backend
@@ -46,6 +46,7 @@ class InferenceContext:
     overlap_stream: Any = None  # 一些情况下推理进程进行异步折叠操作的异步流对象。
     cpu_kv_cache_stream: Any = None  # 用 cpu kv cache 操作的 stream
     is_linear_att_mixed_model: bool = False  # 标记模型是否是full att 混合 linear att 的混合模型。
+    token_lookback_depth: int = 0
 
     def register(
         self,
@@ -54,6 +55,7 @@ class InferenceContext:
         radix_cache: Union[LinearAttPagedRadixCache, RadixCache],
         shm_req_manager: ShmReqManager,
         vocab_size: int,
+        token_lookback_depth: int = 0,
     ):
         self.args = get_env_start_args()
         self.backend: ModeBackend = backend
@@ -61,6 +63,7 @@ class InferenceContext:
         self.req_sampling_manager = self.req_manager.req_sampling_params_manager
         self.radix_cache = radix_cache
         self.shm_req_manager = shm_req_manager
+        self.token_lookback_depth = token_lookback_depth
 
         self.requests_mapping = {}
         self.infer_req_ids = []
@@ -136,6 +139,8 @@ class InferenceContext:
             else:
                 self._linear_att_free_req(free_token_index=free_token_index, req=req)
                 assert len(req.linear_att_len_to_big_page_id) == 0
+        # 下次重新命中缓存时，要重新收集这段前缀的尾巴。
+        req.token_lookback_taken = False
         req.cur_kv_len = 0
         req.shm_req.shm_cur_kv_len = req.cur_kv_len
         return
@@ -615,6 +620,7 @@ class InferReq:
         if self.sampling_param.pd_decode_node is not None:
             self.pd_trans_kv_start_index = self.sampling_param.pd_decode_node.ready_kv_len
 
+        self.token_lookback_taken = False
         self.cur_kv_len = 0
         self.cur_output_len = 0
         self.prompt_selected_logprobs = PromptSelectedLogprobsExt(self)
@@ -824,6 +830,17 @@ class InferReq:
 
     def get_input_token_ids(self):
         return self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
+
+    def take_token_lookback(self) -> Sequence[tuple[int, int, int]]:
+        """第一次 forward 前，取出这段 KV 已经缓存的前缀尾巴。"""
+        depth = g_infer_context.token_lookback_depth
+        if not depth or self.token_lookback_taken:
+            return ()
+        self.token_lookback_taken = True
+        end = self.cur_kv_len
+        start = max(0, end - depth)
+        token_ids = self.shm_req.shm_prompt_ids.arr[start:end].tolist()
+        return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_chuncked_input_token_ids(self):
         chunked_start = self.cur_kv_len

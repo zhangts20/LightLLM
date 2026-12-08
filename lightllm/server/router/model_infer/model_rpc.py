@@ -210,6 +210,7 @@ async def start_model_process(
     saved_env = {
         "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "MACA_VISIBLE_DEVICES": os.environ.get("MACA_VISIBLE_DEVICES"),
+        "MUSA_VISIBLE_DEVICES": os.environ.get("MUSA_VISIBLE_DEVICES"),
         "LIGHTLLM_ONE_VISIBLE_GPU": os.environ.get("LIGHTLLM_ONE_VISIBLE_GPU"),
     }
     # spawn 在 start() 时复制环境。先缩成一张卡再创建进程，子进程 import torch 时就只有设备 0。

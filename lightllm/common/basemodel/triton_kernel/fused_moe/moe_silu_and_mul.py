@@ -1,4 +1,5 @@
 import os
+from typing import Optional
 
 import torch
 
@@ -32,6 +33,7 @@ def _silu_and_mul_kernel_fast(
     layout: tl.constexpr = "blocked",  # "blocked" or "interleaved"
     USE_LIMIT_AND_ALPHA: tl.constexpr = False,
     USE_TANH_APPROXIMATE_GELU: tl.constexpr = False,
+    CLAMP_UP_ADD_ONE: tl.constexpr = True,
 ):
     stride_input_m = tl.cast(stride_input_m, dtype=tl.int64)
     stride_output_m = tl.cast(stride_output_m, dtype=tl.int64)
@@ -77,9 +79,12 @@ def _silu_and_mul_kernel_fast(
             up = tl.minimum(tl.maximum(up, -limit), limit)
             gate = 1 / (1 + tl.exp(-gate * alpha)) * gate
             gate = gate.to(input_ptr.dtype.element_ty)
+            # DeepSeek V4 shared experts clamp the up projection but do not add one.
+            if CLAMP_UP_ADD_ONE:
+                up = up + 1
             tl.store(
                 output_ptr + out_offsets,
-                (up + 1) * gate,
+                up * gate,
                 mask=mask,
             )
         else:
@@ -128,6 +133,7 @@ def _silu_and_mul_fwd_triton(
     limit=None,
     alpha=None,
     run_config=None,
+    clamp_up_add_one=True,
 ):
     assert input.stride(-1) == 1
     assert output.is_contiguous()
@@ -179,6 +185,7 @@ def _silu_and_mul_fwd_triton(
         layout=layout,
         USE_LIMIT_AND_ALPHA=USE_LIMIT_AND_ALPHA,
         USE_TANH_APPROXIMATE_GELU=ffn_use_tanh_approximate_gelu(),
+        CLAMP_UP_ADD_ONE=clamp_up_add_one,
     )
     return
 
@@ -224,9 +231,124 @@ def silu_and_mul_fwd(
     limit=None,
     alpha=None,
     run_config=None,
+    clamp_up_add_one=True,
 ):
     if run_config is None and _try_flashinfer_silu_and_mul(input, output, layout, limit, alpha):
         return
     return _silu_and_mul_fwd_triton(
-        input, output, layout=layout, limit=limit, alpha=alpha, run_config=run_config
+        input,
+        output,
+        layout=layout,
+        limit=limit,
+        alpha=alpha,
+        run_config=run_config,
+        clamp_up_add_one=clamp_up_add_one,
     )
+
+
+@triton.jit
+def _silu_and_mul_quant_fp8(
+    input_ptr,
+    quant_ptr,
+    scale_ptr,
+    input_stride: tl.constexpr,
+    size_n: tl.constexpr,
+    groups,
+    scale_stride_n,
+    limit,
+    alpha,
+    fp8_max: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    GROUPS_PER_CTA: tl.constexpr,
+    USE_LIMIT: tl.constexpr,
+    USE_ALPHA: tl.constexpr,
+    USE_GELU: tl.constexpr,
+):
+    ids = tl.program_id(0) * GROUPS_PER_CTA + tl.arange(0, GROUPS_PER_CTA)
+    rows = ids // (size_n // GROUP_SIZE)
+    group_cols = ids % (size_n // GROUP_SIZE)
+    cols = tl.arange(0, GROUP_SIZE)[None, :]
+    offsets = rows[:, None] * input_stride + group_cols[:, None] * GROUP_SIZE + cols
+    mask = ids[:, None] < groups
+    gate = tl.load(input_ptr + offsets, mask, 0).to(tl.float32)
+    up = tl.load(input_ptr + offsets + size_n, mask, 0).to(tl.float32)
+    if USE_LIMIT:
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+    if USE_ALPHA:
+        gate = 1 / (1 + tl.exp(-gate * alpha)) * gate
+    elif USE_GELU:
+        cubed = gate * gate * gate
+        arg = 0.7978845608028654 * (gate + 0.044715 * cubed)
+        gate = 0.5 * gate * (1.0 + (2.0 / (1.0 + tl.exp(-2.0 * arg)) - 1.0))
+    else:
+        gate = gate / (1 + tl.exp(-gate))
+    gate = gate.to(input_ptr.dtype.element_ty)
+    value = (up * gate.to(tl.float32)).to(input_ptr.dtype.element_ty).to(tl.float32)
+    scale = tl.maximum(tl.max(tl.abs(value), axis=1), 1e-10) / fp8_max
+    scale = tl.exp2(tl.ceil(tl.log2(scale)))
+    quant = tl.clamp(value / scale[:, None], -fp8_max, fp8_max).to(quant_ptr.dtype.element_ty)
+    tl.store(quant_ptr + ids[:, None] * GROUP_SIZE + cols, quant, mask)
+    tl.store(scale_ptr + rows + group_cols * scale_stride_n, scale, ids < groups)
+
+
+def _get_silu_and_mul_quant_fp8_static_key(
+    input: torch.Tensor,
+    group_size: int,
+    dtype: torch.dtype,
+    limit: Optional[float],
+    alpha: Optional[float],
+) -> dict:
+    key = {
+        "N": input.shape[1] // 2,
+        "input_dtype": str(input.dtype),
+        "output_dtype": str(dtype),
+        "group_size": group_size,
+        "clamp": limit is not None,
+        "gelu": ffn_use_tanh_approximate_gelu() and limit is None,
+    }
+    if alpha is not None:
+        key["alpha"] = alpha
+    return key
+
+
+@autotune(
+    kernel_name="silu_and_mul_quant_fp8:v1",
+    configs_gen_func=lambda: [
+        {"GROUPS_PER_CTA": g, "num_warps": w} for g, w in [(1, 1), (4, 1), (4, 4), (8, 4), (16, 4)]
+    ],
+    static_key_func=_get_silu_and_mul_quant_fp8_static_key,
+    run_key_func=lambda input: input.shape[0],
+)
+def silu_and_mul_quant_fp8(
+    input, group_size, dtype, limit=None, alloc_func=torch.empty, run_config=None, alpha=None
+):
+    """Fuse blocked SwiGLU with FP8 quantization and power-of-two scales."""
+    assert input.ndim == 2 and input.stride(1) == 1
+    assert alpha is None or limit is not None
+    assert input.shape[1] % (2 * group_size) == 0 and group_size == triton.next_power_of_2(group_size)
+    m, n = input.shape[0], input.shape[1] // 2
+    quant = alloc_func((m, n), device=input.device, dtype=dtype)
+    aligned_m = triton.cdiv(m, 4) * 4
+    scale = alloc_func((n // group_size, aligned_m), device=input.device, dtype=torch.float32).T[:m, :]
+    if run_config is None:
+        run_config = {"GROUPS_PER_CTA": 4, "num_warps": 4}
+    groups = m * n // group_size
+    _silu_and_mul_quant_fp8[(triton.cdiv(groups, run_config["GROUPS_PER_CTA"]),)](
+        input,
+        quant,
+        scale,
+        input.stride(0),
+        n,
+        groups,
+        scale.stride(1),
+        limit,
+        alpha,
+        torch.finfo(dtype).max,
+        group_size,
+        USE_LIMIT=limit is not None,
+        USE_ALPHA=alpha is not None,
+        USE_GELU=ffn_use_tanh_approximate_gelu() and limit is None,
+        **run_config,
+    )
+    return quant, scale

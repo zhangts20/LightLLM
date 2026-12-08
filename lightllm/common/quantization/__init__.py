@@ -6,6 +6,7 @@ from .w8a8gx import *
 from .deepgemm import *
 from .awq import *
 from .no_quant import *
+from .musa_w4a8 import *
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.device_utils import is_sm100_gpu
 
@@ -29,7 +30,17 @@ class Quantcfg:
         self._parse_custom_cfg(custom_cfg_path)
         self._parse_network_config(network_config)
 
+    def _hardware_platform(self):
+        try:
+            from lightllm.utils.envs_utils import get_env_start_args
+
+            return getattr(get_env_start_args(), "hardware_platform", "cuda")
+        except Exception:
+            return "cuda"
+
     def _get_expert_quant_type(self, expert_dtype):
+        if expert_dtype == "fp4" and self._hardware_platform() == "musa":
+            return "w4a8-musa"
         quant_type = EXPERT_DTYPE_TO_QUANT_TYPE.get(expert_dtype)
         if quant_type is None:
             raise ValueError(
@@ -81,6 +92,9 @@ class Quantcfg:
     def _mapping_quant_method(self):
         if self.hf_quantization_method == "fp8":
             block_size = self.hf_quantization_config.get("weight_block_size", None)
+            if block_size == [32, 32] and self._hardware_platform() == "musa":
+                self.quant_type = "fp8w8a8-b32-musa"
+                logger.info(f"select fp8w8a8-b32 quant way: {self.quant_type}")
             if block_size == [128, 128]:
                 from lightllm.common.quantization.deepgemm import HAS_DEEPGEMM
 

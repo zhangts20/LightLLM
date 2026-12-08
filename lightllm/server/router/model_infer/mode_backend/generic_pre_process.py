@@ -34,6 +34,7 @@ def _stash_maca_pd_mem_indexes(run_reqs, b_q_seq_len, mem_indexes) -> None:
 
 
 def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> Tuple[ModelInput, List[InferReq]]:
+    token_lookback = []
     run_reqs = []
     total_token_num = 0
     input_ids = []
@@ -48,6 +49,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_is_decode_req = []
 
     for req in req_objs:
+        token_lookback.extend(req.take_token_lookback())
         run_reqs.append(req)
         batch_multimodal_params.append(req.multimodal_params)
         b_last_mem_index.append(req.last_kv_mem_index)
@@ -122,6 +124,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         b_is_decode_req=b_is_decode_req,
         b_ready_cache_len=b_ready_cache_len,
         b_prefill_start_loc=b_prefill_start_loc,
+        token_lookback=token_lookback,
         is_prefill=True,
         b_prefill_has_output_cpu=b_prefill_has_output,
         multimodal_params=batch_multimodal_params,
@@ -131,6 +134,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
 
 
 def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[InferReq]]:
+    token_lookback = []
     run_reqs: List[InferReq] = []
     total_token_num = 0
     b_req_idx = []
@@ -140,6 +144,7 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
     b_last_mem_index = []
     multimodal_params = []
     for req in req_objs:
+        token_lookback.extend(req.take_token_lookback())
         run_reqs.append(req)
         b_req_idx.append(req.req_idx)
         seq_len = req.get_cur_total_len()
@@ -209,6 +214,7 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
         b_position_delta=b_position_delta,
         b_shared_seq_len=b_shared_seq_len,
         b_shared_radix_node_id=b_shared_radix_node_id,
+        token_lookback=token_lookback,
         is_prefill=False,
         multimodal_params=multimodal_params,
     )

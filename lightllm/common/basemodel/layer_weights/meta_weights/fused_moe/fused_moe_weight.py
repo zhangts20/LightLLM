@@ -169,6 +169,25 @@ class FusedMoeWeight(BaseWeightTpl):
             shared_expert_gate=shared_expert_gate,
         )
 
+    def experts_with_topk(
+        self,
+        input_tensor: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        is_prefill: Optional[bool] = None,
+        infer_state=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        return self.fuse_moe_impl._fused_experts(
+            input_tensor=input_tensor,
+            w13=self.w13,
+            w2=self.w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            is_prefill=is_prefill,
+            **kwargs,
+        )
+
     def low_latency_dispatch(
         self,
         hidden_states: torch.Tensor,
@@ -363,6 +382,9 @@ class FusedMoeWeight(BaseWeightTpl):
         return weight_list
 
     def _load_weight(self, expert_idx_to_local_idx: Dict[int, int], weights: Dict[str, torch.Tensor]):
+        load_batch = getattr(self.quant_method, "load_moe_experts", None)
+        if load_batch is not None and load_batch(self, expert_idx_to_local_idx, weights):
+            return
         for expert_idx, local_expert_idx in expert_idx_to_local_idx.items():
             with self.lock:
                 self._load_expert(expert_idx, local_expert_idx, weights)

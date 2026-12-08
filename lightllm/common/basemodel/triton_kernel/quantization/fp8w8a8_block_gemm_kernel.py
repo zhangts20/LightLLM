@@ -2,6 +2,7 @@ import torch
 import triton
 import triton.language as tl
 from lightllm.common.triton_utils.autotuner import autotune
+from lightllm.utils.device_utils import is_musa
 from typing import List
 
 
@@ -74,6 +75,91 @@ def _block_scaled_block_gemm(
         acc += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
+
+    acc = acc.to(C.dtype.element_ty)
+
+    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+    mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+    tl.store(c_ptrs, acc, mask=mask)
+
+
+@triton.jit
+def _musa_block_scaled_block_gemm(
+    A,
+    B,
+    C,
+    Ascale,
+    Bscale,
+    M,
+    N,
+    K,
+    group_n,
+    group_k,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_Ascale_m,
+    stride_Ascale_k,
+    stride_Bscale_k,
+    stride_Bscale_n,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    GROUP_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_m, pid_n = grouped_launch(pid, M, N, BLOCK_M, BLOCK_N, GROUP_M)
+
+    offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    offs_bn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+    a_row = A + offs_am[:, None] * stride_am
+    b_col = B + offs_bn[None, :] * stride_bn
+
+    Ascale_ptrs = Ascale + offs_am * stride_Ascale_m
+    offs_bsn = offs_bn // group_n
+    Bscale_ptrs = Bscale + offs_bsn * stride_Bscale_n
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    # One scale covers GROUP_K columns. A wider K tile dots each group on its own scale.
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_start = k * BLOCK_K
+        k_remaining = K - k_start
+        if BLOCK_K > GROUP_K:
+            tl.static_assert(BLOCK_K % GROUP_K == 0)
+            offs_k_sub = tl.arange(0, GROUP_K)
+            for sub in tl.static_range(BLOCK_K // GROUP_K):
+                sub_off = sub * GROUP_K
+                if sub_off < k_remaining:
+                    offs = k_start + sub_off + offs_k_sub
+                    a = tl.load(
+                        a_row + offs[None, :] * stride_ak,
+                        mask=offs_k_sub[None, :] < k_remaining - sub_off,
+                        other=0.0,
+                    )
+                    b = tl.load(
+                        b_col + offs[:, None] * stride_bk,
+                        mask=offs_k_sub[:, None] < k_remaining - sub_off,
+                        other=0.0,
+                    )
+                    offs_ks = k * (BLOCK_K // GROUP_K) + sub
+                    a_s = tl.load(Ascale_ptrs + offs_ks * stride_Ascale_k)
+                    b_s = tl.load(Bscale_ptrs + offs_ks * stride_Bscale_k)
+                    acc += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
+        else:
+            tl.static_assert(GROUP_K % BLOCK_K == 0)
+            offs_k = k_start + tl.arange(0, BLOCK_K)
+            a = tl.load(a_row + offs_k[None, :] * stride_ak, mask=offs_k[None, :] < K, other=0.0)
+            b = tl.load(b_col + offs_k[:, None] * stride_bk, mask=offs_k[:, None] < K, other=0.0)
+            offs_ks = k * BLOCK_K // GROUP_K
+            a_s = tl.load(Ascale_ptrs + offs_ks * stride_Ascale_k)
+            b_s = tl.load(Bscale_ptrs + offs_ks * stride_Bscale_k)
+            acc += tl.dot(a, b) * a_s[:, None] * b_s[None, :]
 
     acc = acc.to(C.dtype.element_ty)
 
@@ -164,8 +250,25 @@ def w8a8_block_fp8_matmul(
             "num_warps": 4,
             "num_stages": 3,
         }
+    # Tuned tiles stay at 128 for one token. The MUSA kernel wraps rows with
+    # `% M` and only stores the live ones, so that tile recomputes the same
+    # row. 32 is the smallest tile that stayed bit-exact; 16 moved an ulp.
+    block_m = run_config["BLOCK_M"]
+    if is_musa() and M < block_m:
+        shrunk = 32
+        while (shrunk << 1) <= M:
+            shrunk <<= 1
+        if shrunk < block_m:
+            run_config = dict(run_config)
+            run_config["BLOCK_M"] = shrunk
     grid = (triton.cdiv(M, run_config["BLOCK_M"]) * triton.cdiv(N, run_config["BLOCK_N"]),)
-    _block_scaled_block_gemm[grid](
+    if is_musa():
+        kernel_call = _musa_block_scaled_block_gemm
+        extra = {"GROUP_K": block_k}
+    else:
+        kernel_call = _block_scaled_block_gemm
+        extra = {}
+    kernel_call[grid](
         A,
         B,
         C,
@@ -186,6 +289,7 @@ def w8a8_block_fp8_matmul(
         Ascale.stride(1),
         Bscale.stride(0),
         Bscale.stride(1),
+        **extra,
         **run_config,
     )
 

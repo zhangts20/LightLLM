@@ -95,7 +95,7 @@ class LlamaMultimodalPreLayerInfer(LlamaPreLayerInfer):
         """
         方便子类继承修改多模态的embed计算的细节实现方式。
         """
-        multimodal_emb(
+        self.platform_backend.ops.multimodal_emb(
             out=out,
             prompt_ids=input_ids,
             text_weight_embs=layer_weight.wte_weight_.weight,
