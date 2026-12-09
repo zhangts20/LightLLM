@@ -187,31 +187,29 @@ class ReqManager:
         b_last_mem_index = b_last_mem_index.cpu()
         need_new_page_mask = (b_seq_len - 1) % page_size == 0
         new_pages_num = int(need_new_page_mask.sum().item())
-        token_idxs = torch.zeros_like(b_seq_len, device=b_seq_len.device)
+        # 默认接在请求已有的最后一个槽位之后，遇到新页时改用分配到的页首。
+        token_idxs = (b_last_mem_index + 1).to(b_seq_len.dtype)
         if new_pages_num > 0:
             new_pages_tokens = self.mem_manager.alloc(new_pages_num * page_size)
             token_idxs[need_new_page_mask] = new_pages_tokens[::page_size]
 
         if b_req_idx is None:
-            mask = ~need_new_page_mask
-            if mask.any():
-                token_idxs[mask] = b_last_mem_index[mask] + 1
             return token_idxs
 
-        b_req_idx = b_req_idx.cpu()
-        for index in range(len(token_idxs)):
-            if need_new_page_mask[index]:
-                continue
-            continues_previous_req = bool(
-                index > 0
-                and b_req_idx[index] == b_req_idx[index - 1]
-                and b_seq_len[index] == b_seq_len[index - 1] + 1
-            )
-            if continues_previous_req:
-                token_idxs[index] = token_idxs[index - 1] + 1
-            else:
-                token_idxs[index] = b_last_mem_index[index] + 1
-        return token_idxs
+        # 同一请求的连续草稿 token 共用传入的末尾槽位，用 Python 整数逐行递推。
+        # 跨页时保留上面分配的页首，下一行从新页继续。
+        req_ids = b_req_idx.tolist()
+        lengths = b_seq_len.tolist()
+        starts_page = need_new_page_mask.tolist()
+        slots = token_idxs.tolist()
+        for index in range(1, len(slots)):
+            if (
+                not starts_page[index]
+                and req_ids[index] == req_ids[index - 1]
+                and lengths[index] == lengths[index - 1] + 1
+            ):
+                slots[index] = slots[index - 1] + 1
+        return b_seq_len.new_tensor(slots)
 
     def _get_need_paged_token_num(self, b_seq_len, b_ready_cache_len=None):
         page_size = get_page_size()

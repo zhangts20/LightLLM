@@ -1,8 +1,50 @@
 {
+  "1024": {
+    "BK": 32,
+    "BV": 64,
+    "num_stages": 1,
+    "num_warps": 2
+  },
+  "128": {
+    "BK": 32,
+    "BV": 64,
+    "num_stages": 1,
+    "num_warps": 2
+  },
+  "16": {
+    "BK": 32,
+    "BV": 32,
+    "num_stages": 1,
+    "num_warps": 4
+  },
+  "256": {
+    "BK": 32,
+    "BV": 64,
+    "num_stages": 1,
+    "num_warps": 2
+  },
   "4": {
     "BK": 32,
     "BV": 32,
     "num_stages": 1,
     "num_warps": 4
+  },
+  "64": {
+    "BK": 32,
+    "BV": 64,
+    "num_stages": 1,
+    "num_warps": 2
+  },
+  "8": {
+    "BK": 32,
+    "BV": 32,
+    "num_stages": 1,
+    "num_warps": 4
+  },
+  "960": {
+    "BK": 32,
+    "BV": 64,
+    "num_stages": 1,
+    "num_warps": 2
   }
 }

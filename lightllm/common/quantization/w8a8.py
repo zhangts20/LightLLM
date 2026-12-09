@@ -8,6 +8,7 @@ from .registry import QUANTMETHODS
 from lightllm.utils.vllm_utils import HAS_VLLM, vllm_ops, cutlass_scaled_mm
 from lightllm.utils.sgl_utils import HAS_SGL_KERNEL, sgl_ops
 from lightllm.utils.maca_utils import maca_w8a8_need_partial_m_split
+from lightllm.utils.device_utils import get_current_device_name
 
 _HAS_SGL_FP8 = HAS_SGL_KERNEL and sgl_ops is not None and hasattr(sgl_ops, "fp8_scaled_mm")
 
@@ -94,20 +95,26 @@ class w8a8QuantizationMethod(BaseQuantizationMethod):
         use_custom_tensor_mananger: bool = True,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        input_scale = None
+        x_q, x_scale = self._quantize_input(input_tensor)
+        return self.apply_quantized(x_q, x_scale, weight_pack, input_tensor.dtype, out, use_custom_tensor_mananger, bias)
+
+    def apply_quantized(
+        self, x_q, x_scale, weight_pack, out_dtype, out=None, use_custom_tensor_mananger=True, bias=None
+    ):
         qweight = weight_pack.weight.t()
-        weight_scale = weight_pack.weight_scale
-        input_scale = None  # dynamic quantization for input tensor
-        x_q, x_scale, x_zp = vllm_ops.scaled_int8_quant(input_tensor, scale=input_scale, azp=None, symmetric=True)
-        m = input_tensor.shape[0]
-        n = qweight.shape[1]
         if out is None:
+            shape = (x_q.shape[0], qweight.shape[1])
             if use_custom_tensor_mananger:
-                out = self.cache_manager.alloc_tensor((m, n), input_tensor.dtype, device=input_tensor.device)
+                out = self.cache_manager.alloc_tensor(shape, out_dtype, device=x_q.device)
             else:
-                out = torch.empty((m, n), dtype=input_tensor.dtype, device=input_tensor.device)
-        self._scaled_mm(out, x_q, qweight, x_scale, weight_scale, bias)
+                out = torch.empty(shape, dtype=out_dtype, device=x_q.device)
+        self._scaled_mm(out, x_q, qweight, x_scale, weight_pack.weight_scale, bias)
         return out
+
+    @staticmethod
+    def _quantize_input(input_tensor):
+        x_q, x_scale, _ = vllm_ops.scaled_int8_quant(input_tensor, scale=None, azp=None, symmetric=True)
+        return x_q, x_scale
 
     @staticmethod
     def _scaled_mm(out, x_q, qweight, x_scale, weight_scale, bias):
@@ -230,6 +237,14 @@ class w8a8CorexQuantizationMethod(w8a8QuantizationMethod):
 
 @QUANTMETHODS.register(["w8a8-vllm", "w8a8"], platform="maca")
 class w8a8MacaQuantizationMethod(w8a8QuantizationMethod):
+    @staticmethod
+    def _quantize_input(input_tensor):
+        if input_tensor.is_contiguous():
+            from lightllm.common.basemodel.triton_kernel.quantization.c500_int8_quant import quantize_decode_rows
+
+            return quantize_decode_rows(input_tensor)
+        return w8a8QuantizationMethod._quantize_input(input_tensor)
+
     @staticmethod
     def _scaled_mm(out, x_q, qweight, x_scale, weight_scale, bias):
         rows = x_q.shape[0]

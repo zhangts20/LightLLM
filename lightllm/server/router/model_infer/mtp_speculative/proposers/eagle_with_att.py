@@ -11,11 +11,34 @@ from lightllm.server.router.model_infer.mtp_speculative.proposers.base import (
 )
 from lightllm.server.router.model_infer.mtp_speculative.proposers.proposal_type import EagleSpecProposal
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import get_env_start_args, get_page_size
 
 
 class EagleWithAttProposer(BaseSpecProposer):
     """使用 attention KV cache 的 EAGLE proposer。"""
+
+    @staticmethod
+    def _eager_verify_group_size(draft_model, batch_size, req_num):
+        backend = getattr(draft_model, "decode_att_backend", None)
+        if not req_num or not getattr(backend, "supports_grouped_eagle_extend", False):
+            return 1
+        # 递归草稿模型按行数捕获计算图，图内每个请求只有一条 query。
+        # 只有走图外推理时，才把同一请求的多条 query 分组以复用 KV 前缀。
+        graph = getattr(draft_model, "graph", None)
+        if graph is not None and batch_size <= graph.max_batch_size:
+            return 1
+        args = draft_model.args
+        width = args.mtp_step + 1
+        if (
+            args.mtp_mode == "eagle_with_att"
+            and not args.mtp_dynamic_verify
+            and not args.enable_tpsp_mix_mode
+            and not args.enable_decode_microbatch_overlap
+            and batch_size == req_num * width
+            and width <= get_page_size()
+        ):
+            return width
+        return 1
 
     def fill_draft_model_kv_state(
         self,
@@ -93,6 +116,8 @@ class EagleWithAttProposer(BaseSpecProposer):
         verify_draft_input = copy.copy(target_model_input)
         verify_draft_input.input_ids = target_next_token_ids
         verify_draft_input.mtp_draft_input_hiddens = target_model_output.mtp_collector.spec_hidden
+        verify_width = self._eager_verify_group_size(draft_model, verify_draft_input.batch_size, req_num)
+        verify_draft_input.decode_query_group_size = verify_width
         extend_output = draft_model.forward(verify_draft_input)
 
         # 只在 req_num 行 logits 上进行 argmax，避免为未接受的 verify 行执行
@@ -103,15 +128,15 @@ class EagleWithAttProposer(BaseSpecProposer):
             schedule_scores_by_step.append(draft_token_probs.float().unsqueeze(1))
         else:
             draft_token_ids = self._gen_argmax_token_ids(accepted_tail_output)
-        proposal_token_ids_by_step.append(draft_token_ids.unsqueeze(1))
 
         if draft_step == 1:
             return EagleSpecProposal(
-                token_ids=torch.cat(proposal_token_ids_by_step, dim=1),
+                token_ids=draft_token_ids.unsqueeze(1),
                 extra_mem_indexes_cpu=[],
-                schedule_scores=torch.cat(schedule_scores_by_step, dim=1) if self.enable_dynmaic_mtp else None,
+                schedule_scores=schedule_scores_by_step[0] if self.enable_dynmaic_mtp else None,
             )
 
+        proposal_token_ids_by_step.append(draft_token_ids.unsqueeze(1))
         # 一次 Triton kernel 合并抽取 accepted-tail 的 hidden、请求索引、
         # 序列长度、position delta 和共享 radix 元数据，构造 req_num 行的
         # 单 token decode 输入。通用算子同时返回 accepted-tail input ids，

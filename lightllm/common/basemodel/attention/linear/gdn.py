@@ -469,7 +469,7 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             v=value,
             initial_state=ssm_states,
             final_state=ssm_states,
-            cu_seqlens=cu_seqlens_q.to(torch.long),
+            cu_seqlens=cu_seqlens_q,
             ssm_state_indices=self.b_ssm_buffer_idx,
             ssm_state_write_indices=self.b_ssm_buffer_idx,
             num_accepted_tokens=self.b_num_accepted_tokens,

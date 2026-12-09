@@ -130,10 +130,11 @@ def chunk_fwd_kernel_o(
 
 def _get_chunk_o_configs():
     stages = [1] if _low_shared_mem() else [2, 3, 4]
+    bv_list = [*BKV_LIST, 64] if is_maca() else BKV_LIST
     return [
         {"BK": BK, "BV": BV, "num_warps": num_warps, "num_stages": num_stages}
         for BK in BKV_LIST
-        for BV in BKV_LIST
+        for BV in bv_list
         for num_warps in NUM_WARPS
         for num_stages in stages
     ]
@@ -147,9 +148,13 @@ def _get_chunk_o_static_key(q, v, chunk_size):
     return {"H": H, "K": K, "V": V, "BT": BT}
 
 
-def _get_chunk_o_run_key(q, v):
-    # Return batch * heads as run key
-    return q.shape[0] * q.shape[2]
+def _get_chunk_o_run_key(q, chunk_size):
+    batch_heads = q.shape[0] * q.shape[2]
+    if is_maca():
+        # 按 token 分块数区分长短 prefill，单块输入沿用原有缓存键。
+        block_tokens = 64 if FLA_GDN_FIX_BT else chunk_size
+        return batch_heads * triton.cdiv(q.shape[1], block_tokens)
+    return batch_heads
 
 
 @autotune(

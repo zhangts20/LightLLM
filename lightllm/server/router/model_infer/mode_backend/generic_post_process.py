@@ -2,6 +2,7 @@ import torch
 from typing import Callable, List, Optional, Sequence, Tuple
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
+from lightllm.utils.device_utils import is_maca
 from lightllm.utils.envs_utils import get_env_start_args
 
 
@@ -25,6 +26,7 @@ def sample(
         skip_top_k,
         skip_top_p,
         exist_req_use_random_seed,
+        max_top_k,
     ) = _get_post_sample_tensors(reqs)
     target_device = g_infer_context.platform_backend.runtime.target_device()
 
@@ -96,25 +98,24 @@ def sample(
 
     if is_all_greedy:
         batch_next_token_ids = torch.argmax(logits, -1)
-        batch_next_token_probs = torch.gather(probs, dim=1, index=batch_next_token_ids.view(-1, 1))
-        return batch_next_token_ids.view(-1), torch.log(batch_next_token_probs).view(-1)
-
-    elif skip_top_k and skip_top_p:
-        # topk 等于整个词表，topp 等于1.0，等价于不进行topk topp过滤，直接进行随机采样，可以提升采样速度
-        generators = [req.generator for req in reqs] if exist_req_use_random_seed else None
-        batch_next_token_ids = _random_sample(probs, generators)
-        batch_next_token_probs = torch.gather(probs, dim=1, index=batch_next_token_ids.view(-1, 1))
-        return batch_next_token_ids.view(-1), torch.log(batch_next_token_probs).view(-1)
-
     else:
         generators = [req.generator for req in reqs] if exist_req_use_random_seed else None
-        batch_next_token_ids, batch_next_token_logprobs = g_infer_context.platform_backend.sampling.top_p_top_k_sample(
-            probs=probs,
-            top_ps=b_top_ps,
-            top_ks=b_top_ks,
-            generators=generators,
-        )
-        return batch_next_token_ids.view(-1), batch_next_token_logprobs.view(-1)
+        if skip_top_k and skip_top_p:
+            batch_next_token_ids = _random_sample(probs, generators)
+        else:
+            batch_next_token_ids, batch_next_token_logprobs = (
+                g_infer_context.platform_backend.sampling.top_p_top_k_sample(
+                    probs=probs,
+                    top_ps=b_top_ps,
+                    top_ks=b_top_ks,
+                    generators=generators,
+                    **({"max_top_k": max_top_k} if get_env_start_args().sampling_backend == "maca_triton" else {}),
+                )
+            )
+            return batch_next_token_ids.view(-1), batch_next_token_logprobs.view(-1)
+
+    batch_next_token_probs = torch.gather(probs, dim=1, index=batch_next_token_ids.view(-1, 1))
+    return batch_next_token_ids.view(-1), batch_next_token_probs.log().view(-1)
 
 
 def _top_p_top_k(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch.Tensor):
@@ -141,13 +142,23 @@ def _top_p_top_k_ascend(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch
     return probs_sort, probs_idx
 
 
-def _top_p_top_k_maca(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch.Tensor):
+def _top_p_top_k_maca(
+    probs: torch.Tensor,
+    top_ps: torch.Tensor,
+    top_ks: torch.Tensor,
+    max_top_k: int,
+):
     vocab_size = probs.shape[-1]
-    max_k = int(top_ks.max().item())
+    max_k = int(top_ks.max().item()) if max_top_k is None else max_top_k
     if max_k <= 0 or max_k >= vocab_size:
         return _top_p_top_k(probs, top_ps, top_ks)
 
-    probs_sort, probs_idx = torch.topk(probs, max_k, dim=-1)
+    if is_maca() and probs.is_contiguous() and max_k <= 32:
+        from lightllm.common.basemodel.triton_kernel.post_process.c500_sampling import topk_decode_probs
+
+        probs_sort, probs_idx = topk_decode_probs(probs, max_k)
+    else:
+        probs_sort, probs_idx = torch.topk(probs, max_k, dim=-1)
     rank = torch.arange(max_k, device=probs.device).view(1, -1)
     probs_sort = probs_sort.clone()
     probs_sort[rank >= top_ks.view(-1, 1)] = 0.0
@@ -156,12 +167,23 @@ def _top_p_top_k_maca(probs: torch.Tensor, top_ps: torch.Tensor, top_ks: torch.T
     return probs_sort, probs_idx
 
 
+def _maca_sample_compact_topk(probs: torch.Tensor, vocab_size: int) -> torch.Tensor:
+    smallest, largest = torch.aminmax(probs)
+    torch._assert_async((smallest >= 0) & (largest < float("inf")), "invalid multinomial probabilities")
+    torch._assert_async((probs.amax(dim=1) > 0).all(), "invalid multinomial distribution (sum of probabilities <= 0)")
+    # 每行按完整词表生成噪声，只取前 k 列。这样在相同种子下，各候选项用到的随机数
+    # 和采样后的随机数生成器状态都与原来的 torch.multinomial 一致。
+    noise = probs.new_empty((probs.shape[0], vocab_size)).exponential_()
+    return (probs / noise[:, : probs.shape[1]]).argmax(dim=1, keepdim=True)
+
+
 def top_p_top_k_sample_triton(
     *,
     probs: torch.Tensor,
     top_ps: torch.Tensor,
     top_ks: torch.Tensor,
     generators: Sequence[Optional[torch.Generator]] | None = None,
+    max_top_k: int | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sampling_backend = get_env_start_args().sampling_backend
 
@@ -192,16 +214,18 @@ def top_p_top_k_sample_triton(
         return next_token_ids.view(-1), next_token_logprobs.view(-1)
 
     elif sampling_backend == "maca_triton":
-        probs_sort, probs_idx = _top_p_top_k_maca(probs, top_ps, top_ks)
-        if generators is None:
+        probs_sort, probs_idx = _top_p_top_k_maca(probs, top_ps, top_ks, max_top_k)
+        if generators is not None:
+            sampled_index = _random_sample(probs_sort, generators).view(-1, 1)
+        elif is_maca() and probs_sort.shape[1] <= 256:
+            sampled_index = _maca_sample_compact_topk(probs_sort, probs.shape[1])
+        else:
             if probs_sort.shape[-1] == probs.shape[-1]:
                 sample_probs = probs_sort
             else:
                 sample_probs = probs.new_zeros(probs.shape)
                 sample_probs[:, : probs_sort.shape[-1]] = probs_sort
             sampled_index = torch.multinomial(sample_probs, num_samples=1, replacement=True)
-        else:
-            sampled_index = _random_sample(probs_sort, generators).view(-1, 1)
         next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index)
         next_token_logprobs = torch.log(torch.gather(probs_sort, dim=1, index=sampled_index))
 
@@ -271,11 +295,9 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
 
     # invalid token ids
     invalid_token_ids: List[int] = []
-    has_invalid_token_ids = False
     cu_invalid_token_num = [0]
-    invalid_token_num_start = 0
 
-    for i, req_obj in enumerate(reqs):
+    for req_obj in reqs:
         sample_param = req_obj.sampling_param
         shm_param = sample_param.shm_param
         exponential_decay_length_penalty = shm_param.exponential_decay_length_penalty.to_tuple()
@@ -296,11 +318,8 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
         if req_obj.generator is not None:
             exist_req_use_random_seed = True
         req_idxes.append(req_obj.req_idx)
-        invalid_token_num_start += len(req_obj.sampling_param.invalid_token_ids)
-        cu_invalid_token_num.append(invalid_token_num_start)
-        if len(req_obj.sampling_param.invalid_token_ids) > 0:
-            has_invalid_token_ids = True
-            invalid_token_ids.extend(req_obj.sampling_param.invalid_token_ids)
+        invalid_token_ids.extend(sample_param.invalid_token_ids)
+        cu_invalid_token_num.append(len(invalid_token_ids))
 
     req_idxes_cpu = g_pin_mem_manager.gen_from_list(key="req_idxes", data=req_idxes, dtype=torch.int32)
     temperatures_cpu = g_pin_mem_manager.gen_from_list(key="temperatures", data=temperatures, dtype=torch.float32)
@@ -311,6 +330,7 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
     )
     mask_eos_reqs_cpu = g_pin_mem_manager.gen_from_list(key="mask_eos_reqs", data=mask_eos_reqs, dtype=torch.bool)
 
+    has_invalid_token_ids = bool(invalid_token_ids)
     if has_invalid_token_ids:
         invalid_token_ids_cpu = g_pin_mem_manager.gen_from_list(
             key="invalid_token_ids", data=invalid_token_ids, dtype=torch.int32
@@ -334,4 +354,5 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
         skip_top_k,
         skip_top_p,
         exist_req_use_random_seed,
+        max(top_ks, default=0),
     )

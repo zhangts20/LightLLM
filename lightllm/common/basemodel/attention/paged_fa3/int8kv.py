@@ -14,6 +14,7 @@ from .fp import (
     PagedFa3DecodeAttState,
     PagedFa3PrefillAttState,
     maca_flash_attn_varlen_func,
+    maca_flash_attn_with_kvcache,
 )
 from .fp_npu import (
     PagedFa3AscendAttBackend,
@@ -870,6 +871,20 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             max_kv = max(max_kv, prefix_len + q_len)
 
         infer = self.infer_state
+        # C500 上，单请求命中至少 32K 的前缀时，使用打包 KV 的快路径。
+        if len(self.request_slices) == 1 and self.max_prefix_len >= 32768:
+            # 打包后的 KV 只有一行，行号为 0，与原请求 ID 无关。
+            # Q 的首个累积偏移量固定为 0，可直接用作缓存行索引。
+            return maca_flash_attn_with_kvcache(
+                q.unsqueeze(0),
+                k_pack.unsqueeze(0),
+                v_pack.unsqueeze(0),
+                cache_seqlens=infer.b_seq_len.int(),
+                cache_batch_idx=self.cu_seqlens_q[:1],
+                softmax_scale=sm_scale,
+                causal=True,
+                num_splits=1,
+            ).squeeze(0)
         cu_seqlens_k = getattr(infer, "b1_cu_kv_seq_len", None)
         if cu_seqlens_k is None or int(cu_seqlens_k[-1]) != kv_off:
             cu_seqlens_k = torch.tensor(cu_k, dtype=torch.int32, device=q.device)

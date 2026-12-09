@@ -140,17 +140,17 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
     b_req_idx = []
     b_mtp_index = []
     b_seq_len = []
-    b_q_seq_len = []
+    first_rows = []
     b_last_mem_index = []
     multimodal_params = []
     for req in req_objs:
         token_lookback.extend(req.take_token_lookback())
+        first_rows.append(len(run_reqs))
         run_reqs.append(req)
         b_req_idx.append(req.req_idx)
         seq_len = req.get_cur_total_len()
         assert req.cur_kv_len == seq_len - 1, f"{req.cur_kv_len} {seq_len}"
         b_seq_len.append(seq_len)
-        b_q_seq_len.append(1)
         total_token_num += seq_len
         b_mtp_index.append(0)
         multimodal_params.append(req.multimodal_params)
@@ -164,13 +164,11 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
             total_token_num += seq_len
             b_mtp_index.append(step + 1)
             multimodal_params.append(req.multimodal_params)
-            b_q_seq_len.append(1)
             b_last_mem_index.append(req.last_kv_mem_index)
 
     # 空 DP rank 同样构建完整的 decode ModelInput；BaseModel 会在 token
     # gather 和 attention 初始化之前补入内部 dummy request。
     max_kv_seq_len = max(b_seq_len, default=0)
-    max_q_seq_len = max(b_q_seq_len, default=1)
 
     b_req_idx = torch.tensor(b_req_idx, dtype=torch.int32, device="cpu")
     b_seq_len = torch.tensor(b_seq_len, dtype=torch.int32, device="cpu")
@@ -197,14 +195,14 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
         b_last_mem_index=b_last_mem_index,
         b_req_idx=b_req_idx,
     )
-    for req, mtp_index, mem_index in zip(run_reqs, b_mtp_index, mem_indexes):
-        if mtp_index == 0:
-            req.last_kv_mem_index = mem_index.item()
+    slots = mem_indexes.tolist()
+    for req, first_row in zip(req_objs, first_rows):
+        req.last_kv_mem_index = slots[first_row]
 
     model_input = ModelInput(
         batch_size=b_seq_len.shape[0],
         total_token_num=total_token_num,
-        max_q_seq_len=max_q_seq_len,
+        max_q_seq_len=1,
         max_kv_seq_len=max_kv_seq_len,
         input_ids=None,
         mem_indexes_cpu=mem_indexes,

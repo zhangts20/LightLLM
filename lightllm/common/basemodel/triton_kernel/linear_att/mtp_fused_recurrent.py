@@ -16,51 +16,22 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
-from lightllm.platform import get_backend
-from lightllm.utils.device_utils import is_corex
+from lightllm.utils.device_utils import is_corex, is_maca
 
 
 def _mtp_configs():
-    if get_backend().name == "maca":
+    if is_maca():
         return [
             {"BV": bv, "num_warps": w, "num_stages": 1} for bv in (8, 16, 32, 64) for w in (1, 2, 4)
         ]
     return [{"num_warps": w, "num_stages": s} for w in (1, 2, 4) for s in (1, 2, 3)]
 
 
-def _mtp_static(
-    q,
-    k,
-    v,
-    initial_state,
-    cu_seqlens,
-    ssm_state_indices,
-    ssm_state_write_indices,
-    num_accepted_tokens,
-    A_log,
-    dt_bias,
-    a_raw,
-    b_raw,
-    final_state,
-):
+def _mtp_static(k, v):
     return {"H": int(k.shape[2]), "HV": int(v.shape[2]), "K": int(k.shape[-1]), "V": int(v.shape[-1])}
 
 
-def _mtp_run(
-    q,
-    k,
-    v,
-    initial_state,
-    cu_seqlens,
-    ssm_state_indices,
-    ssm_state_write_indices,
-    num_accepted_tokens,
-    A_log,
-    dt_bias,
-    a_raw,
-    b_raw,
-    final_state,
-):
+def _mtp_run(q):
     return int(q.shape[1])
 
 
@@ -163,6 +134,35 @@ def _fused_recurrent_gated_delta_rule_fwd_npu_kernel(
 
 
 @triton.jit
+def _prepare_maca_mtp_inputs(
+    q, k, a, b, A_log, dt_bias, q_norm, k_norm, decay, beta,
+    stride_q: tl.constexpr, stride_k: tl.constexpr, stride_a: tl.constexpr, stride_b: tl.constexpr,
+    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, scale: tl.constexpr, BLOCK_GROUP: tl.constexpr,
+):
+    token, head = tl.program_id(0), tl.program_id(1)
+    col = head * K + tl.arange(0, K)
+    query = tl.load(q + token * stride_q + col).to(tl.float32)
+    key = tl.load(k + token * stride_k + col).to(tl.float32)
+    query = (query / tl.sqrt(tl.sum(query * query, 0) + 1e-6)) * scale
+    key = key / tl.sqrt(tl.sum(key * key, 0) + 1e-6)
+    tl.store(q_norm + token * H * K + col, query)
+    tl.store(k_norm + token * H * K + col, key)
+
+    group: tl.constexpr = HV // H
+    lane = tl.arange(0, BLOCK_GROUP)
+    v_head = head * group + lane
+    valid = lane < group
+    alpha = tl.load(a + token * stride_a + v_head, valid, other=0).to(tl.float32)
+    raw_beta = tl.load(b + token * stride_b + v_head, valid, other=0).to(tl.float32)
+    log_rate = tl.load(A_log + v_head, valid, other=0).to(tl.float32)
+    bias = tl.load(dt_bias + v_head, valid, other=0).to(tl.float32)
+    x = alpha + bias
+    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    tl.store(decay + token * HV + v_head, tl.exp(-tl.exp(log_rate) * softplus), valid)
+    tl.store(beta + token * HV + v_head, tl.sigmoid(raw_beta), valid)
+
+
+@triton.jit
 def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     q,
     k,
@@ -200,8 +200,13 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     stride_write_indices_tok: tl.constexpr,
     SOFTPLUS_BETA: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
+    PREPARED: tl.constexpr = False,
 ):
-    i_v, i_n, i_hv = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    i_v = tl.program_id(0)
+    if PREPARED:
+        i_n, i_hv = tl.program_id(2), tl.program_id(1)
+    else:
+        i_n, i_hv = tl.program_id(1), tl.program_id(2)
     i_h = i_hv // (HV // H)
     bos, eos = (
         tl.load(cu_seqlens + i_n).to(tl.int64),
@@ -218,8 +223,9 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     p_q = q + bos * stride_q_tok + i_h * K + o_k
     p_k = k + bos * stride_k_tok + i_h * K + o_k
     p_v = v + bos * stride_v_tok + i_hv * V + o_v
-    b_A_log = tl.load(A_log + i_hv).to(tl.float32)
-    b_dt_bias = tl.load(dt_bias + i_hv).to(tl.float32)
+    if not PREPARED:
+        b_A_log = tl.load(A_log + i_hv).to(tl.float32)
+        b_dt_bias = tl.load(dt_bias + i_hv).to(tl.float32)
     p_a_raw = a_raw + bos * stride_a_tok + i_hv
     p_b_raw = b_raw + bos * stride_b_tok + i_hv
 
@@ -231,7 +237,8 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
     i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
-    p_h0 = h0 + tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(tl.int64) * stride_init_state_token
+    initial_slot = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(tl.int64)
+    p_h0 = h0 + initial_slot * stride_init_state_token
     p_h0 = p_h0 + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
     b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
@@ -240,20 +247,24 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
 
-        b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
-        b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
-        b_q = b_q * scale
-        b_a = tl.load(p_a_raw).to(tl.float32)
-        x = b_a + b_dt_bias
-        softplus_x = tl.where(
-            SOFTPLUS_BETA * x <= SOFTPLUS_THRESHOLD,
-            (1.0 / SOFTPLUS_BETA) * tl.log(1.0 + tl.exp(SOFTPLUS_BETA * x)),
-            x,
-        )
-        b_g = -tl.exp(b_A_log) * softplus_x
-        b_h *= tl.exp(b_g)
-        b_b = tl.load(p_b_raw).to(tl.float32)
-        b_beta = tl.sigmoid(b_b)
+        if PREPARED:
+            b_h *= tl.load(p_a_raw)
+            b_beta = tl.load(p_b_raw)
+        else:
+            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+            b_q = b_q * scale
+            b_a = tl.load(p_a_raw).to(tl.float32)
+            x = b_a + b_dt_bias
+            softplus_x = tl.where(
+                SOFTPLUS_BETA * x <= SOFTPLUS_THRESHOLD,
+                (1.0 / SOFTPLUS_BETA) * tl.log(1.0 + tl.exp(SOFTPLUS_BETA * x)),
+                x,
+            )
+            b_g = -tl.exp(b_A_log) * softplus_x
+            b_h *= tl.exp(b_g)
+            b_b = tl.load(p_b_raw).to(tl.float32)
+            b_beta = tl.sigmoid(b_b)
         b_v -= tl.sum(b_h * b_k[:, None], 0)
         b_v *= b_beta
         b_h += b_k[:, None] * b_v[None, :]
@@ -280,13 +291,6 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
 # ---------------------------------------------------------------------------
 
 
-@autotune(
-    kernel_name="mtp_fused_recurrent:v1",
-    configs_gen_func=_mtp_configs,
-    static_key_func=_mtp_static,
-    run_key_func=_mtp_run,
-    mutates_args=["final_state"],
-)
 def mtp_fused_recurrent_gated_delta_rule(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -300,7 +304,7 @@ def mtp_fused_recurrent_gated_delta_rule(
     dt_bias: torch.Tensor,
     a_raw: torch.Tensor,
     b_raw: torch.Tensor,
-    final_state: torch.Tensor,
+    final_state: torch.Tensor | None = None,
     run_config=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused recurrent gated delta rule with fused gating (GDN layer).
@@ -328,6 +332,39 @@ def mtp_fused_recurrent_gated_delta_rule(
         ``(o, final_state)`` where ``o`` is ``[1, T, HV, V]`` and
         ``final_state`` is ``[N, HV, K, V]``.
     """
+    # 省略 final_state 时，显式传入原地更新的状态，供自动调优在预热时备份和恢复。
+    return _mtp_fused_recurrent(
+        q=q, k=k, v=v, initial_state=initial_state, cu_seqlens=cu_seqlens,
+        ssm_state_indices=ssm_state_indices, ssm_state_write_indices=ssm_state_write_indices,
+        num_accepted_tokens=num_accepted_tokens, A_log=A_log, dt_bias=dt_bias, a_raw=a_raw, b_raw=b_raw,
+        final_state=initial_state if final_state is None else final_state,
+        run_config=run_config,
+    )
+
+
+@autotune(
+    kernel_name="mtp_fused_recurrent:v1",
+    configs_gen_func=_mtp_configs,
+    static_key_func=_mtp_static,
+    run_key_func=_mtp_run,
+    mutates_args=["final_state"],
+)
+def _mtp_fused_recurrent(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    ssm_state_write_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    a_raw: torch.Tensor,
+    b_raw: torch.Tensor,
+    final_state: torch.Tensor,
+    run_config=None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     scale = k.shape[-1] ** -0.5
 
     _, H, K = k.shape[1], k.shape[2], k.shape[3]
@@ -341,13 +378,14 @@ def mtp_fused_recurrent_gated_delta_rule(
     b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw)
     BK = triton.next_power_of_2(K)
     assert K == BK, f"K={K} must be a power of 2"
+    prepared = is_maca()
     if q.device.type == "npu":
         BV = min(triton.next_power_of_2(V), 64)
         num_warps = 4
         num_stages = 1
-    elif get_backend().name == "maca":
+    elif prepared:
         if run_config is None:
-            BV = min(triton.next_power_of_2(V), 16)
+            BV = min(triton.next_power_of_2(V), 32)
             num_warps = 1
             num_stages = 1
         else:
@@ -365,6 +403,20 @@ def mtp_fused_recurrent_gated_delta_rule(
     NV = triton.cdiv(V, BV)
 
     o = q.new_empty(v.shape)
+    if prepared:
+        # 同组的 V 头复用归一化后的 Q/K，各 V 分块复用预计算的门控值。
+        tokens = q.shape[1]
+        q_norm = torch.empty(q.shape, device=q.device, dtype=torch.float32)
+        k_norm = torch.empty_like(q_norm)
+        decay = torch.empty((tokens, HV), device=q.device, dtype=torch.float32)
+        beta = torch.empty_like(decay)
+        _prepare_maca_mtp_inputs[(tokens, H)](
+            q, k, a_raw, b_raw, A_log, dt_bias, q_norm, k_norm, decay, beta,
+            stride_q_tok, stride_k_tok, stride_a_tok, stride_b_tok, H, HV, K, scale,
+            BLOCK_GROUP=triton.next_power_of_2(HV // H), num_warps=1,
+        )
+        q, k, a_raw, b_raw = q_norm, k_norm, decay, beta
+        stride_q_tok, stride_k_tok, stride_a_tok, stride_b_tok = H * K, H * K, HV, HV
     stride_init_state_token = initial_state.stride(0)
     stride_final_state_token = final_state.stride(0)
     stride_o_tok = o.stride(1)
@@ -420,17 +472,19 @@ def mtp_fused_recurrent_gated_delta_rule(
     else:
         assert ssm_state_indices.stride(-1) == 1, "2D ssm_state_indices must have contiguous rows"
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
-        grid = (NV, N, HV)
-        _fused_recurrent_gated_delta_rule_fwd_cuda_kernel[grid](
+        grid = (NV, HV, N) if prepared else (NV, N, HV)
+        kernel_kwargs = dict(
             **common_args,
             ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=num_accepted_tokens,
             stride_indices_seq=stride_indices_seq,
             stride_indices_tok=stride_indices_tok,
+            PREPARED=prepared,
             stride_write_indices_tok=stride_write_indices_tok,
             num_warps=num_warps,
             num_stages=num_stages,
         )
+        _fused_recurrent_gated_delta_rule_fwd_cuda_kernel[grid](**kernel_kwargs)
     return o, final_state
 
 

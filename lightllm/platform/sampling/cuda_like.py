@@ -101,8 +101,11 @@ def top_p_top_k_sample(
     top_ps: torch.Tensor,
     top_ks: torch.Tensor,
     generators: List[Optional[torch.Generator]] | None = None,
+    max_top_k: int | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    return top_p_top_k_sample_triton(probs=probs, top_ps=top_ps, top_ks=top_ks, generators=generators)
+    return top_p_top_k_sample_triton(
+        probs=probs, top_ps=top_ps, top_ks=top_ks, generators=generators, max_top_k=max_top_k
+    )
 
 
 @register_sampling_op("cuda_like", sampling_backend="sglang_kernel")

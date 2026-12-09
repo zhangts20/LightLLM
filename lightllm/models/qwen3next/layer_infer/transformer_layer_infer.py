@@ -24,6 +24,7 @@ from lightllm.distributed import all_reduce
 from lightllm.utils.envs_utils import get_env_start_args
 from functools import partial
 from lightllm.utils.device_utils import is_corex
+from lightllm.common.quantization.w8a8 import w8a8MacaQuantizationMethod
 
 logger = init_logger(__name__)
 
@@ -354,8 +355,19 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
     ) -> torch.Tensor:
         num_tokens = z.shape[0]
         core_attn_out = core_attn_out.view(-1, core_attn_out.shape[-1])
+        projection = layer_weight.linear_out_proj
+        # 仅在 128 个 token 时启用融合量化。实测在更长输入上，融合后的 BF16 投影输出与原路径有差异。
+        if (
+            self.platform_backend == "maca"
+            and z.shape[0] == 128
+            and isinstance(projection.quant_method, w8a8MacaQuantizationMethod)
+        ):
+            from lightllm.common.basemodel.triton_kernel.quantization.c500_int8_quant import quantize_gated_rmsnorm
+
+            q, scales = quantize_gated_rmsnorm(core_attn_out, z, layer_weight.linear_norm.weight, self.eps_)
+            return projection.quant_method.apply_quantized(q, scales, projection.mm_param, z.dtype, bias=projection.bias)
         z = z.contiguous().view(-1, z.shape[-1])
         norm_out = layer_weight.linear_norm(core_attn_out, z, self.eps_)
         core_attn_out = norm_out.view(num_tokens, -1)
-        output = layer_weight.linear_out_proj.mm(core_attn_out)
+        output = projection.mm(core_attn_out)
         return output

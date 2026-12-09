@@ -7,6 +7,7 @@ from lightllm.common.basemodel.layer_weights.base_layer_weight import BaseLayerW
 from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaPreAndPostLayerWeight
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import PostLayerInferTpl
+from lightllm.common.basemodel.triton_kernel.logits_transpose import transpose_logits
 from lightllm.distributed.communication_op import all_gather
 
 
@@ -112,7 +113,7 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
         logic_batch = None
 
         ans_logics = self.alloc_tensor((token_num, vocab_size), dtype=torch.float32, device=hidden.device)
-        ans_logics[:, :] = gather_data.permute(1, 0)
+        transpose_logits(gather_data, ans_logics)
         gather_data = None
         return ans_logics
 
