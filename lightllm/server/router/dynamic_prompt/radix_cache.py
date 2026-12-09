@@ -231,11 +231,13 @@ class RadixCache:
                 self.evict_tree_set.add(new_node)
             return 0, new_node
 
-    def match_prefix(self, key, update_refs=False):
+    def match_prefix(self, key, update_refs=False, return_values=True):
         assert len(key) != 0
         ans_value_list = []
         tree_node = self._match_prefix_helper(self.root_node, key, ans_value_list, update_refs=update_refs)
         if tree_node != self.root_node:
+            if not return_values:
+                return tree_node, tree_node.node_prefix_total_len, None
             if len(ans_value_list) != 0:
                 value = torch.concat(ans_value_list)
             else:

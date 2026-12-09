@@ -245,7 +245,7 @@ class MemoryManager:
             node_world_size = get_node_world_size()
             shm_name = f"{get_unique_server_name()}_mem_manager_{get_current_rank_in_node()}"
             obj_bytes_array = [ForkingPickler.dumps(self).tobytes() for _ in range(node_world_size * 2)]
-            obj_size = len(obj_bytes_array[0])
+            obj_size = max(map(len, obj_bytes_array))
             shm = create_or_link_shm(
                 name=shm_name, expected_size=obj_size * (node_world_size * 2) + 4 + 4, force_mode="create"
             )
@@ -254,7 +254,7 @@ class MemoryManager:
             shm.buf[4:8] = obj_size.to_bytes(4, "little")
             start_index = 8
             for obj_bytes in obj_bytes_array:
-                shm.buf[start_index : start_index + obj_size] = obj_bytes
+                shm.buf[start_index : start_index + len(obj_bytes)] = obj_bytes
                 start_index += obj_size
 
     @staticmethod

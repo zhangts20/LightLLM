@@ -191,7 +191,7 @@ class PDChunckedTransTask:
             raise ValueError(error_info)
         if self.page_kind == "kv":
             assert len(self.mem_indexes) == (self.end_kv_index - self.start_kv_index)
-        elif self.page_kind == "linear_att_state":
+        elif self.page_kind in ("linear_att_state", "att_state"):
             assert self.start_kv_index == self.end_kv_index
             assert len(self.mem_indexes) == 0
         else:

@@ -290,7 +290,7 @@ class AttentionStateManager:
                 state.initialize_page_pools(
                     big_page_capacity=big_page_capacity,
                     small_page_capacity=small_page_capacity,
-                    pin_memory=torch.device(device).type == "cuda",
+                    pin_memory=torch.device(device).type in ("cuda", "musa"),
                 )
             self.bounded_att_cpu_load_big_page_slot = big_page_capacity - 2
             self.bounded_att_cpu_offload_big_page_slot = big_page_capacity - 1

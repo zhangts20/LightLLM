@@ -10,6 +10,7 @@ import pickle
 from typing import List, Dict, Union, Optional
 from lightllm.utils.log_utils import init_logger
 from lightllm.common.kv_cache_mem_manager import MemoryManager
+from lightllm.common.kv_cache_mem_manager.attention_state_pd import AttentionStatePDMemory
 from lightllm.server.pd_io_struct import (
     PDChunckedTransTask,
     PDChunckedTransTaskGroup,
@@ -228,17 +229,35 @@ class _DecodeTransModule:
     def _warmup(self):
         for dp_index in range(self.args.dp // self.args.nnodes):
             with torch.cuda.stream(stream=self.copy_cuda_stream):
-                cur_mem = self.mem_managers[self.device_id]
-                cur_mem.read_page_kv_move_buffer_to_mem(
-                    mem_indexes=[0],
-                    page_index=0,
-                    dp_index=dp_index,
-                    mem_managers=self.mem_managers,
-                    dp_world_size=self.dp_world_size,
-                    target_tp_index=self.device_id if is_maca() else None,
-                )
+                self._read_page(mem_indexes=[0], page_index=0, dp_index=dp_index)
                 torch.cuda.current_stream().synchronize()
         return
+
+    def _read_page(self, mem_indexes, page_index, dp_index, page_kind="kv", req_idx=None, state_token_len=None):
+        cur_mem = self.mem_managers[self.device_id]
+        if isinstance(cur_mem, AttentionStatePDMemory):
+            cur_mem.copy_page(
+                self.mem_managers,
+                dp_index,
+                self.dp_world_size,
+                mem_indexes=mem_indexes,
+                page_index=page_index,
+                page_kind=page_kind,
+                req_idx=req_idx,
+                state_token_len=state_token_len,
+                write=False,
+            )
+        else:
+            cur_mem.read_page_kv_move_buffer_to_mem(
+                mem_indexes,
+                page_index=page_index,
+                dp_index=dp_index,
+                mem_managers=self.mem_managers,
+                dp_world_size=self.dp_world_size,
+                page_kind=page_kind,
+                req_idx=req_idx,
+                **({"target_tp_index": self.device_id} if is_maca() else {}),
+            )
 
     @log_exception
     def recv_task_loop(self):
@@ -834,16 +853,13 @@ class _DecodeTransModule:
                 materialize = getattr(self.transporter, "materialize_maca_page", None)
                 if materialize is not None:
                     materialize(trans_task.dst_page_index, trans_task.page_kind)
-                cur_mem = self.mem_managers[self.device_id]
-                cur_mem.read_page_kv_move_buffer_to_mem(
+                self._read_page(
                     trans_task.mem_indexes,
                     page_index=trans_task.dst_page_index,
                     dp_index=trans_task.decode_dp_index,
-                    mem_managers=self.mem_managers,
-                    dp_world_size=self.dp_world_size,
                     page_kind=trans_task.page_kind,
                     req_idx=trans_task.req_idx,
-                    target_tp_index=self.device_id if is_maca() else None,
+                    state_token_len=trans_task.end_kv_index,
                 )
                 copy_end_event.record(self.copy_cuda_stream)
             self.success_queue.put((copy_end_event, copy_start_event, trans_task))

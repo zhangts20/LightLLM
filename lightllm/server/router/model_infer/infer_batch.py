@@ -22,7 +22,7 @@ from lightllm.utils.device_utils import get_target_device
 from lightllm.server.req_id_generator import convert_sub_id_to_group_id
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.utils.custom_kernel_utis import custom_cat
-from lightllm.utils.envs_utils import get_env_start_args
+from lightllm.utils.envs_utils import get_env_start_args, get_page_size
 from lightllm.server.pd_io_struct import PDDecodeNodeInfo
 from lightllm.server.embed_cache.embed_cache_client import CpuEmbedCacheClient
 from lightllm.server.router.model_infer.infer_req_ext import FinalTokenMetadataExt, PromptSelectedLogprobsExt
@@ -73,6 +73,22 @@ class InferenceContext:
         self.is_linear_att_mixed_model = isinstance(self.req_manager, ReqManagerForMamba)
 
         self.platform_backend = get_backend()
+        self.pd_attention_manager = getattr(backend.model, "att_state_manager", None) if backend.is_pd_mode else None
+        self.state_prefix_cache = None
+        if (
+            backend.run_mode == "prefill"
+            and radix_cache is not None
+            and not self.args.disable_chunked_prefill
+            and self.pd_attention_manager is not None
+            and self.pd_attention_manager.bounded_att_small_page_allocator is not None
+        ):
+            from lightllm.server.router.dynamic_prompt.attention_state_prefix_cache import AttentionStatePrefixCache
+
+            stride = self.args.linear_att_hash_page_size
+            page_size = get_page_size()
+            if stride % page_size:
+                raise ValueError(f"linear_att_hash_page_size ({stride}) must be a multiple of PAGE_SIZE ({page_size})")
+            self.state_prefix_cache = AttentionStatePrefixCache(self.pd_attention_manager, stride)
 
         return
 
@@ -379,6 +395,9 @@ class InferenceContext:
         """
         该函数用于在线性混合模型prefill后,如果存在大页匹配的情况下，将线性层状态复制到
         """
+        if self.state_prefix_cache is not None:
+            for req in reqs:
+                self.state_prefix_cache.save(req)
         if not self.is_linear_att_mixed_model:
             return
 
@@ -597,6 +616,8 @@ class InferReq:
             self.get_chuncked_input_token_ids = self.get_chuncked_input_token_ids_for_linear_att
 
         self._init_all_state()
+        cache = g_infer_context.state_prefix_cache
+        self.prefix_hashes = cache.hashes(self) if cache is not None else []
 
         self.generator = None
         if self.sampling_param.shm_param.seed != -1:
@@ -651,20 +672,34 @@ class InferReq:
         assert (
             g_infer_context.is_linear_att_mixed_model is False
         ), "current _match_radix_cache does not support linear att hybrid model, to do..."
+        manager = g_infer_context.pd_attention_manager
+        if manager is not None and self.cur_kv_len == 0:
+            manager.reset_bounded_att_state([self.req_idx])
+            g_infer_context.platform_backend.runtime.current_stream().synchronize()
         enable_prompt_cache = (not self.sampling_param.disable_prompt_cache) and g_infer_context.radix_cache is not None
         if enable_prompt_cache and self.get_cur_total_len() > 1 and self.cur_kv_len == 0:
             input_token_ids = self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
             key = torch.tensor(input_token_ids, dtype=torch.int64, device="cpu")
             key = key[0 : len(key) - 1]  # 最后一个不需要，因为需要一个额外的token，让其在prefill的时候输出下一个token的值
-            share_node, kv_len, value_tensor = g_infer_context.radix_cache.match_prefix(key, update_refs=True)
-            if share_node is not None:
-                self.shared_kv_node = share_node
-                ready_cache_len = share_node.node_prefix_total_len
-                # 从 cpu 到 gpu 是流内阻塞操作
-                g_infer_context.req_manager.req_to_token_indexs[self.req_idx, 0:ready_cache_len] = value_tensor
-                self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                self.last_kv_mem_index = value_tensor[-1].item() if ready_cache_len > 0 else -1
-                self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
+            if manager is not None:
+                if self.args.run_mode == "prefill":
+                    hit_len = 0
+                    if self.prefix_hashes:
+                        _, kv_len, _ = g_infer_context.radix_cache.match_prefix(key, return_values=False)
+                        hit_len = g_infer_context.state_prefix_cache.restore(self, kv_len)
+                    key = key[:hit_len]
+                else:
+                    # A KV-only decode hit still needs the terminal state and first output from prefill.
+                    key = key[:-1]
+            if len(key) > 0:
+                share_node, kv_len, value_tensor = g_infer_context.radix_cache.match_prefix(key, update_refs=True)
+                if share_node is not None:
+                    self.shared_kv_node = share_node
+                    # 从 cpu 到 gpu 是流内阻塞操作
+                    g_infer_context.req_manager.req_to_token_indexs[self.req_idx, :kv_len] = value_tensor
+                    self.cur_kv_len = int(kv_len)
+                    self.last_kv_mem_index = value_tensor[-1].item()
+                    self.shm_req.prompt_cache_len = self.cur_kv_len
 
         self.shm_req.shm_cur_kv_len = self.cur_kv_len
         return
@@ -843,9 +878,7 @@ class InferReq:
         return [(self.req_idx, position, token_id) for position, token_id in enumerate(token_ids, start)]
 
     def get_chuncked_input_token_ids(self):
-        chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
-        return self.shm_req.shm_prompt_ids.arr[0:chunked_end]
+        return self.shm_req.shm_prompt_ids.arr[:self.get_chuncked_input_token_len()]
 
     def get_chuncked_input_token_ids_for_linear_att(self):
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
@@ -865,6 +898,11 @@ class InferReq:
     def get_chuncked_input_token_len(self):
         chunked_start = self.cur_kv_len
         chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
+        if self.prefix_hashes:
+            stride = g_infer_context.state_prefix_cache.stride
+            next_block = chunked_start // stride + 1
+            if next_block <= len(self.prefix_hashes):
+                chunked_end = min(chunked_end, next_block * stride)
         return chunked_end
 
     def get_chuncked_input_token_len_for_linear_att(self):

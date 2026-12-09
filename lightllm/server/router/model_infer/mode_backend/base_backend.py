@@ -237,7 +237,12 @@ class ModeBackend:
         if self.args.run_mode in ["prefill", "decode"] or self.args.enable_dp_prompt_cache_fetch:
             # 如果存在需要跨进程使用mem manger的特性，则将mem manager写入到 shm中，方便
             # 读取
-            self.model.mem_manager.write_to_shm(req_manager=self.model.req_manager)
+            mem_manager = self.model.mem_manager
+            if g_infer_context.pd_attention_manager is not None:
+                from lightllm.common.kv_cache_mem_manager.attention_state_pd import AttentionStatePDMemory
+
+                mem_manager = AttentionStatePDMemory(g_infer_context.pd_attention_manager)
+            mem_manager.write_to_shm(req_manager=self.model.req_manager)
             dist_barrier(group=self.node_nccl_group)
             # 沐曦上 graph 占满 DMA queue 后，别的进程再 ncclCommInitRank 会卡在建 queue。
             # 只在 maca + nccl 时把传输线程留在这个已经录过 graph 的进程里。
