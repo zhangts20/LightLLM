@@ -153,8 +153,8 @@ class Autotuner:
             self._cache_dir = os.path.join(
                 Path(__file__).parent,
                 "autotune_kernel_configs",
-                get_triton_version(),
                 get_current_device_name(),
+                get_triton_version(),
                 self.kernel_name,
             )
             os.makedirs(self._cache_dir, exist_ok=True)
