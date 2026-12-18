@@ -1,0 +1,254 @@
+{
+  "1": {
+    "BLOCK_N": 16,
+    "n_splits": 208,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "2": {
+    "BLOCK_N": 16,
+    "n_splits": 104,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "3": {
+    "BLOCK_N": 16,
+    "n_splits": 136,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "4": {
+    "BLOCK_N": 16,
+    "n_splits": 52,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "5": {
+    "BLOCK_N": 16,
+    "n_splits": 120,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "6": {
+    "BLOCK_N": 16,
+    "n_splits": 104,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "7": {
+    "BLOCK_N": 16,
+    "n_splits": 104,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "8": {
+    "BLOCK_N": 16,
+    "n_splits": 52,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "9": {
+    "BLOCK_N": 16,
+    "n_splits": 112,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "10": {
+    "BLOCK_N": 16,
+    "n_splits": 104,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "11": {
+    "BLOCK_N": 16,
+    "n_splits": 112,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "12": {
+    "BLOCK_N": 16,
+    "n_splits": 120,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "13": {
+    "BLOCK_N": 16,
+    "n_splits": 120,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "14": {
+    "BLOCK_N": 16,
+    "n_splits": 88,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "15": {
+    "BLOCK_N": 16,
+    "n_splits": 96,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "16": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "17": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "18": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "19": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "20": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "21": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "22": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "23": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "24": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "25": {
+    "BLOCK_N": 16,
+    "n_splits": 60,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "26": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "27": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "28": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "29": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "30": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "31": {
+    "BLOCK_N": 16,
+    "n_splits": 64,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "32": {
+    "BLOCK_N": 16,
+    "n_splits": 52,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "40": {
+    "BLOCK_N": 16,
+    "n_splits": 60,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "48": {
+    "BLOCK_N": 16,
+    "n_splits": 60,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "56": {
+    "BLOCK_N": 16,
+    "n_splits": 60,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  },
+  "64": {
+    "BLOCK_N": 16,
+    "n_splits": 60,
+    "num_stages": 1,
+    "num_warps": 2,
+    "scenario": "mla;cvt_shm_no_pad"
+  }
+}

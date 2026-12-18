@@ -10,6 +10,10 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
+from lightllm.utils.device_utils import get_device_sm_count
+
+
+_LONG_CONTEXT = tl.constexpr(65536)
 
 
 def _next_pow2(n: int) -> int:
@@ -34,10 +38,14 @@ def _fp16_dot_enabled() -> bool:
     return os.getenv("LIGHTLLM_INT8KV_FP16_DOT", "1").lower() in ("on", "true", "1")
 
 
-def _split_count(batch_size: int, max_kv_len: int, block_seq: int) -> int:
-    needed = max(1, triton.cdiv(max(max_kv_len, 1), block_seq))
-    cap = 64 if batch_size >= 16 else 128
-    return max(1, min(needed, cap))
+def _decode_splits(cfg, batch, max_kv_len, page_size, allow_dynamic) -> tuple[int, int]:
+    # 配置缺失时沿用原来的显存上限。第二个返回值为 0 时，两阶段均使用固定分片数。
+    base = cfg.get("n_splits") or (64 if batch >= 16 else 128)
+    base = max(1, min(base, triton.cdiv(max_kv_len, page_size)))
+    long_splits = cfg.get("long_splits", 0)
+    if allow_dynamic and max_kv_len >= _LONG_CONTEXT.value and long_splits > base:
+        return long_splits, base
+    return base, 0
 
 
 @triton.jit
@@ -78,6 +86,8 @@ def _fwd_int8kv_decode_stage1(
     stride_lse_h,
     stride_lse_s,
     sliding_left,
+    SEQLEN_STRIDE: tl.constexpr,
+    REQ_INDEX_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -97,8 +107,8 @@ def _fwd_int8kv_decode_stage1(
     split_id = tl.program_id(2)
     n_splits = tl.num_programs(2)
 
-    table_row = tl.load(Token_req_indices + cur_batch) if USE_TOKEN_TABLE else cur_batch
-    kv_len = tl.load(B_seqlen + cur_batch)
+    table_row = tl.load(Token_req_indices + cur_batch * REQ_INDEX_STRIDE) if USE_TOKEN_TABLE else cur_batch
+    kv_len = tl.load(B_seqlen + cur_batch * SEQLEN_STRIDE)
     n_kv_blocks = tl.cdiv(kv_len, PAGE_SIZE)
     if split_id >= n_kv_blocks:
         return
@@ -247,6 +257,14 @@ def _dequant_tile(data, scales, GROUP_SHIFT: tl.constexpr):
 
 
 @triton.jit
+def _active_splits(kv_len, capacity, SHORT_SPLITS: tl.constexpr):
+    # 按实际 token 数切换，避免末页未填满时提前使用长序列分片。
+    if SHORT_SPLITS:
+        return tl.where(kv_len < _LONG_CONTEXT, SHORT_SPLITS, capacity)
+    return capacity
+
+
+@triton.jit
 def _fwd_int8kv_decode_stage1_fp16(
     Q,
     K,
@@ -300,17 +318,23 @@ def _fwd_int8kv_decode_stage1_fp16(
     USE_TOKEN_TABLE: tl.constexpr,
     USE_SLIDING_WINDOW: tl.constexpr,
     PREFETCH_PAGES: tl.constexpr,
+    SPLIT_GROUP: tl.constexpr,
+    SHORT_SPLITS: tl.constexpr,
 ):
     GROUP_SIZE: tl.constexpr = 1 << GROUP_SHIFT
-    cur_batch = tl.program_id(0)
+    # 同一请求的分片相邻调度，减少补齐请求造成的空转。
+    idx = tl.program_id(0)
     cur_kv_head = tl.program_id(1)
-    split_id = tl.program_id(2)
-    n_splits = tl.num_programs(2)
+    cur_batch = idx // SPLIT_GROUP
+    # 每两个请求错开组内顺序，分散短序列的首个有效分片。
+    split_id = tl.program_id(2) * SPLIT_GROUP + ((idx ^ (cur_batch >> 1)) % SPLIT_GROUP)
+    n_splits = tl.num_programs(2) * SPLIT_GROUP
 
     table_row = tl.load(Token_req_indices + cur_batch * REQ_INDEX_STRIDE) if USE_TOKEN_TABLE else cur_batch
     kv_len = tl.load(B_seqlen + cur_batch * SEQLEN_STRIDE)
     n_kv_blocks = tl.cdiv(kv_len, PAGE_SIZE)
-    if split_id >= n_kv_blocks:
+    n_splits = _active_splits(kv_len, n_splits, SHORT_SPLITS)
+    if split_id >= tl.minimum(n_kv_blocks, n_splits):
         return
     block_bias = 0
     span_blocks = n_kv_blocks
@@ -536,12 +560,13 @@ def _fwd_int8kv_decode_stage2(
     BLOCK_D: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
-    UNROLL: tl.constexpr,
+    SHORT_SPLITS: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_out_head = tl.program_id(1)
     kv_len = tl.load(B_seqlen + cur_batch * SEQLEN_STRIDE)
-    used = tl.minimum(tl.cdiv(kv_len, PAGE_SIZE), n_splits)
+    pages = tl.cdiv(kv_len, PAGE_SIZE)
+    used = tl.minimum(pages, _active_splits(kv_len, n_splits, SHORT_SPLITS))
 
     offs_d = tl.arange(0, BLOCK_D)
     if BLOCK_D < HEAD_DIM:
@@ -554,13 +579,11 @@ def _fwd_int8kv_decode_stage2(
     mid = Mid_O + cur_batch * stride_mid_b + cur_out_head * stride_mid_h + offs_d
     lse = Mid_LSE + cur_batch * stride_lse_b + cur_out_head * stride_lse_h
     # 整组展开，尾组只读有效项，保持分片归约顺序。
-    start = 0
-    if UNROLL:
-        start = used // 8 * 8
-        for first in range(0, start, 8):
-            for inner in tl.static_range(8):
-                split = first + inner
-                acc, m_i, l_i = _merge_split(mid, lse, split, stride_mid_s, stride_lse_s, d_mask, acc, m_i, l_i)
+    start = used // 8 * 8
+    for first in range(0, start, 8):
+        for inner in tl.static_range(8):
+            split = first + inner
+            acc, m_i, l_i = _merge_split(mid, lse, split, stride_mid_s, stride_lse_s, d_mask, acc, m_i, l_i)
     for split in range(start, used):
         acc, m_i, l_i = _merge_split(mid, lse, split, stride_mid_s, stride_lse_s, d_mask, acc, m_i, l_i)
 
@@ -581,12 +604,25 @@ def _uses_fp16_dot(dtype: torch.dtype) -> bool:
 def _int8_decode_configs():
     # BLOCK_N=128 需要 90112 字节共享内存，C500 的上限是 65536 字节。
     # C500 开启 TRITON_ENABLE_CALCULATE_CONF 时，32/64 列的 tile 配 4/8 个 warp 会算错。
-    return [
+    configs = [
         {"BLOCK_N": bn, "num_warps": w, "num_stages": s, "scenario": scen}
         for bn in (16, 32, 64)
         for w in ((1, 2, 4, 8) if bn == 16 else (1, 2))
         for s in (1, 2)
         for scen in ("mla", "mla;cvt_shm_no_pad")
+    ]
+    # 仅对常用的 16 列 tile 追加分片搜索，避免和所有编译参数做笛卡尔积。
+    fixed_splits = (52, 56, 60, 64, 68, 72, 76, 80, 88, 96, 104, 108, 112, 120, 128, 136, 208)
+    split_configs = [{"n_splits": n} for n in fixed_splits]
+    split_configs += [
+        {"n_splits": n, "long_splits": long_n}
+        for n, long_n in ((64, 88), (128, 136), (128, 176), (128, 208), (128, 256))
+    ]
+    return configs + [
+        config | splits
+        for config in configs
+        if config["BLOCK_N"] == 16 and config["num_warps"] <= 2
+        for splits in split_configs
     ]
 
 
@@ -627,6 +663,7 @@ def int8kv_flash_decode(
     sliding_window: tuple[int, int] = (-1, -1),
     quant_group_size: int = 8,
     max_kv_len: Optional[int] = None,
+    may_pad_requests: bool = False,
     out: Optional[torch.Tensor] = None,
     alloc_func=torch.empty,
     run_config: Optional[dict] = None,
@@ -642,10 +679,10 @@ def int8kv_flash_decode(
     n_kv = k.shape[1]
     if n_q % n_kv != 0:
         raise ValueError(f"H_Q={n_q} must be divisible by H_KV={n_kv}")
-    if quant_group_size <= 0 or quant_group_size & (quant_group_size - 1):
-        raise ValueError(f"quant_group_size must be a positive power of two, got {quant_group_size}")
-    if head_dim % quant_group_size != 0:
-        raise ValueError(f"head_dim {head_dim} is not divisible by group {quant_group_size}")
+    if quant_group_size <= 0 or quant_group_size & (quant_group_size - 1) or head_dim % quant_group_size:
+        raise ValueError(
+            f"quant_group_size must be a positive power of two dividing head_dim={head_dim}, got {quant_group_size}"
+        )
     gqa = n_q // n_kv
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(head_dim)
@@ -655,20 +692,14 @@ def int8kv_flash_decode(
     if use_swa and sliding_window[1] not in (0, -1):
         raise NotImplementedError("right sliding window is not supported")
 
-    cfg = dict(_default_run_config())
-    if run_config:
-        cfg.update(run_config)
-    # 以页为单位划分 split。
-    block_n = cfg["BLOCK_N"]
-    while page_size % block_n != 0:
-        block_n //= 2
+    cfg = _default_run_config() | (run_config or {})
+    # BLOCK_N 为 2 的幂，取能整分页的最大 tile。
+    block_n = math.gcd(page_size, cfg["BLOCK_N"])
 
     if max_kv_len is None:
         max_kv_len = int(cache_seqlens.max().item())
     if use_swa:
         max_kv_len = min(max_kv_len, sliding_left + q_len + page_size)
-    n_splits = cfg["n_splits"] if cfg.get("n_splits") else _split_count(batch, max_kv_len, page_size)
-    n_splits = max(1, n_splits)
 
     block_d = _next_pow2(head_dim)
     num_groups = block_d // quant_group_size
@@ -676,15 +707,15 @@ def int8kv_flash_decode(
     q_rows = _q_rows(q_len, gqa)
     fp16_dot = _uses_fp16_dot(q.dtype)
 
-    # 小批次按特征并行合并，保持分片归约顺序。
-    unroll_merge = fp16_dot and head_dim == 256 and q_len in (1, 4)
-    merge_parts = 1
-    if unroll_merge:
-        heads = batch * n_out_head
-        merge_parts = 4 if heads <= 96 else 2 if heads <= 192 else 1
+    # 预取从第 0 页开始，按页内连续槽位读取完整特征。
+    can_prefetch = fp16_dot and token_req_indices is None and not use_swa and head_dim == block_d
+    n_splits, short_splits = _decode_splits(cfg, batch, max_kv_len, page_size, can_prefetch)
 
+    # 输出头不足时沿特征维拆分，目标为每个 SM 至少两个程序，每份至少 64 列。
+    target_parts = triton.cdiv(2 * get_device_sm_count(), max(1, batch * n_out_head))
+    merge_parts = min(triton.cdiv(block_d, 64), _next_pow2(target_parts))
     mid_o = alloc_func((batch, n_out_head, n_splits, block_d), dtype=q.dtype, device=q.device)
-    if unroll_merge and merge_parts == 1:
+    if cfg["num_warps"] > 1 and merge_parts == 1:
         # 相邻程序沿批次写入 LSE，转置仅改变视图。
         mid_lse = alloc_func((n_splits, n_out_head, batch), dtype=torch.float32, device=q.device).transpose(0, 2)
     else:
@@ -692,30 +723,25 @@ def int8kv_flash_decode(
     if out is None:
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
 
-    # q_len=1 时，decode 可见整个前缀以及当前 token。
-    use_causal = bool(causal) and q_len > 1
-
-    grid = (batch, n_kv, n_splits)
-    seqlen_stride = 1
+    split_group = 1
     if fp16_dot:
-        stage1_call = _fwd_int8kv_decode_stage1_fp16
-        seqlen_stride = cache_seqlens.stride(0)
-        # 预取从第 0 页开始，按页内连续槽位读取完整特征。
-        can_prefetch = token_req_indices is None and not use_swa and head_dim == block_d
-        # C500 实测，KV 块或输出累加器过大时，逐页加载更快。
+        # KV 块或输出累加器过大时，逐页加载更快。
         prefetch_pages = can_prefetch and block_n * block_d <= 4096 and q_rows * block_d <= 8192
+        if may_pad_requests and prefetch_pages and n_splits % 4 == 0:
+            split_group = 4
+        stage1_call = _fwd_int8kv_decode_stage1_fp16
         stage1_kwargs = {
-            "SEQLEN_STRIDE": seqlen_stride,
-            "REQ_INDEX_STRIDE": token_req_indices.stride(0) if token_req_indices is not None else 1,
+            "SPLIT_GROUP": split_group,
+            "SHORT_SPLITS": short_splits,
             "GROUP_SHIFT": quant_group_size.bit_length() - 1,
             "PREFETCH_PAGES": prefetch_pages,
         }
     else:
         stage1_call = _fwd_int8kv_decode_stage1
         stage1_kwargs = {"GROUP_SIZE": quant_group_size}
-        cache_seqlens = cache_seqlens.contiguous()
-        if token_req_indices is not None:
-            token_req_indices = token_req_indices.contiguous()
+
+    req_indices = token_req_indices if token_req_indices is not None else cache_seqlens
+    grid = (batch * split_group, n_kv, n_splits // split_group)
     stage1_call[grid](
         q,
         k,
@@ -723,7 +749,7 @@ def int8kv_flash_decode(
         v,
         v_scale,
         page_table,
-        token_req_indices if token_req_indices is not None else cache_seqlens,
+        req_indices,
         cache_seqlens,
         mid_o,
         mid_lse,
@@ -753,6 +779,8 @@ def int8kv_flash_decode(
         mid_lse.stride(1),
         mid_lse.stride(2),
         sliding_left,
+        SEQLEN_STRIDE=cache_seqlens.stride(0),
+        REQ_INDEX_STRIDE=req_indices.stride(0),
         HEAD_DIM=head_dim,
         BLOCK_D=block_d,
         BLOCK_N=block_n,
@@ -762,7 +790,7 @@ def int8kv_flash_decode(
         N_Q=n_q,
         NUM_GROUPS=num_groups,
         PAGE_SIZE=page_size,
-        CAUSAL=use_causal,
+        CAUSAL=bool(causal) and q_len > 1,
         USE_TOKEN_TABLE=token_req_indices is not None,
         USE_SLIDING_WINDOW=use_swa,
         num_warps=int(cfg["num_warps"]),
@@ -786,12 +814,12 @@ def int8kv_flash_decode(
         out.stride(2),
         out.stride(3),
         n_splits,
-        SEQLEN_STRIDE=seqlen_stride,
+        SEQLEN_STRIDE=cache_seqlens.stride(0),
         N_Q=n_q,
         BLOCK_D=block_d // merge_parts,
         HEAD_DIM=head_dim,
         PAGE_SIZE=page_size,
-        UNROLL=unroll_merge,
+        SHORT_SPLITS=short_splits,
         num_warps=1,
         num_stages=1,
         scenario="mla",

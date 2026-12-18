@@ -1089,6 +1089,13 @@ class PagedFa3Int8KVMacaDecodeAttState(PagedFa3DecodeAttState):
         )
 
         super().init_state()
+        # 若少一个请求也会选中同一张图，回放时可能有补齐行。按请求组宽度换算图的行数。
+        prev_rows = self.infer_state.batch_size - self.decode_max_q_seq_len
+        self.may_pad_requests = (
+            self.infer_state.is_cuda_graph
+            and prev_rows > 0
+            and prev_rows not in self.backend.model.graph.graph_batch_sizes
+        )
         if not _uses_fp16_dot(self.backend.model.data_type):
             # 保留 C500 原生点积的舍入方式。
             self.b_att_seq_len = self.b_att_seq_len.contiguous()
@@ -1155,6 +1162,7 @@ class PagedFa3Int8KVMacaDecodeAttState(PagedFa3DecodeAttState):
             sliding_window=window_size,
             quant_group_size=group_size,
             max_kv_len=int(self.infer_state.max_kv_seq_len if self.causal else self.block_max_kv_len),
+            may_pad_requests=self.may_pad_requests,
             alloc_func=alloc_func,
         )
         return output.reshape(-1, q.shape[1], q.shape[2])[:q.shape[0]]
