@@ -85,10 +85,12 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
             and not args.enable_rl
             and args.sampling_backend == "maca_triton"
         ):
-            # 词表和验证行需均分，候选 ID 用 FP32 无损传输。
+            # 词表需均分，候选 ID 用 FP32 无损传输。
             vocab = self.pre_post_weight.lm_head_weight_.vocab_size
             if vocab <= 2**24 and vocab % tp == 0:
-                self.local_logits_rows = tuple(rows for rows in (128, 256) if rows % tp == 0)
+                # 每个请求占 mtp_step + 1 行，只对能按 TP 均分的验证行做分片。
+                max_rows = self.max_req_num * (args.mtp_step + 1)
+                self.local_logits_rows = range(tp, max_rows + 1, tp)
 
     def _decode_output(self, last_input_embs, infer_state):
         # 捕图时按补齐后的行数选择输出布局。

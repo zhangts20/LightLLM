@@ -43,7 +43,8 @@ class MacaVocabOutput(ModelOutput):
 
     def topk(self, k: int, mask_padding: Optional[Callable[[torch.Tensor], None]]):
         """按行分配计算任务，汇总每行的 top-k 概率和 token ID。"""
-        local = self.logits.t().contiguous()
+        # 去掉补齐行后仍可分组，调整为通信布局时只拷贝一次。
+        local = self.logits.t()
         vocab, rows = local.shape
         tp = self.comm.world_size
         # 每卡负责连续的一段验证行，对完整词表做 softmax。
