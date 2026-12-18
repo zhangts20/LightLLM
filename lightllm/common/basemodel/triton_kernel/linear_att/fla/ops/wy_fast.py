@@ -13,6 +13,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices
 from lightllm.common.triton_utils.autotuner import autotune
@@ -176,7 +177,9 @@ def recompute_w_u_fwd(
     wy_cfg = {"num_warps": 4, "num_stages": 3} if run_config is None else run_config
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    recompute_w_u_fwd_kernel[(NT, B * H)](
+    launch(
+        recompute_w_u_fwd_kernel,
+        (NT, B * H),
         k=k,
         v=v,
         beta=beta,

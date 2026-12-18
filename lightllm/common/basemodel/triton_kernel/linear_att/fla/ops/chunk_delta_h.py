@@ -12,6 +12,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, safe_exp
@@ -321,7 +322,9 @@ def chunk_gated_delta_rule_fwd_h(
     grid = (triton.cdiv(V, BV), N * H)
     launch_kwargs = {"pipeline": "cpasync"} if is_maca() else {}
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    launch(
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
+        grid,
         k=k,
         v=u,
         w=w,

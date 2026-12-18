@@ -36,6 +36,7 @@ def _fwd_kernel_flash_decode_stage1(
     BLOCK_SEQ: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    INT32_OFFSETS: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -74,7 +75,7 @@ def _fwd_kernel_flash_decode_stage1(
             mask=offs_n_new < cur_batch_end_index,
             other=0,
         )
-        k_loc = k_loc.to(tl.int64)
+        k_loc = k_loc.to(tl.int32) if INT32_OFFSETS else k_loc.to(tl.int64)
         off_k = k_loc[:, None] * stride_kbs + cur_kv_head * stride_kh + offs_d[None, :]
         k = tl.load(K + off_k, mask=offs_n_new[:, None] < cur_batch_end_index, other=0.0)
         att_value = tl.sum(q[None, :] * k, 1)
@@ -104,10 +105,22 @@ def _fwd_kernel_flash_decode_stage1(
 
 @torch.no_grad()
 def flash_decode_stage1(
-    q, k, v, Req_to_tokens, B_req_idx, B_Seqlen, max_len_in_batch, mid_out, mid_out_logsumexp, block_seq
+    q,
+    k,
+    v,
+    Req_to_tokens,
+    B_req_idx,
+    B_Seqlen,
+    max_len_in_batch,
+    mid_out,
+    mid_out_logsumexp,
+    block_seq,
+    *,
+    block_n=16,
+    int32_offsets=False,
 ):
     BLOCK_SEQ = block_seq
-    BLOCK_N = 16
+    BLOCK_N = block_n
     assert BLOCK_SEQ % BLOCK_N == 0
     # shape constraints
     Lq, Lk = q.shape[-1], k.shape[-1]
@@ -150,6 +163,7 @@ def flash_decode_stage1(
         BLOCK_SEQ=BLOCK_SEQ,
         BLOCK_DMODEL=Lk,
         BLOCK_N=BLOCK_N,
+        INT32_OFFSETS=int32_offsets,
         num_warps=1,
         num_stages=2,
     )

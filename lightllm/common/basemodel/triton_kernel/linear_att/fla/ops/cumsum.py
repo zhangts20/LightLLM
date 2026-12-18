@@ -11,6 +11,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices
 from .utils import check_shared_mem, input_guard
@@ -192,7 +193,9 @@ def chunk_local_cumsum_scalar(
     num_warps = run_config.get("num_warps", 2)
 
     grid = (NT, B * H)
-    chunk_local_cumsum_scalar_kernel[grid](
+    launch(
+        chunk_local_cumsum_scalar_kernel,
+        grid,
         g_org,
         g,
         cu_seqlens,

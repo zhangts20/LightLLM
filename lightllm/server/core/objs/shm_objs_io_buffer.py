@@ -36,6 +36,10 @@ class ShmObjsIOBuffer:
         with self.lock:
             return self.int_view[0] == 0
 
+    def may_be_ready(self):
+        """Cheap negative hint only. Confirm readiness under the lock before consuming."""
+        return self.int_view[0] == self.node_world_size
+
     def is_ready(self):
         with self.lock:
             return self.int_view[0] == self.node_world_size

@@ -46,6 +46,30 @@ def _sample_maca_uniform(logits, k, p, mask, sampler):
     )
 
 
+def _plain_greedy(reqs):
+    """Skip transfers only when every penalty, mask and temperature is an identity."""
+    for req in reqs:
+        params = req.sampling_param.shm_param
+        if (
+            params.top_k != 1
+            or params.temperature != 1.0
+            or params.presence_penalty != 0.0
+            or params.frequency_penalty != 0.0
+            or params.repetition_penalty != 1.0
+            or params.exponential_decay_length_penalty.to_tuple()[1] != 1.0
+            or len(req.sampling_param.invalid_token_ids) > 0
+            or req.get_cur_total_len() - req.shm_req.input_len < params.min_new_tokens - 1
+        ):
+            return False
+    return bool(reqs)
+
+
+def _greedy_sample(logits, probs):
+    ids = torch.argmax(logits, -1)
+    selected = torch.gather(probs, dim=1, index=ids.view(-1, 1))
+    return ids.view(-1), torch.log(selected).view(-1)
+
+
 def sample(
     logits: torch.Tensor,
     reqs: List[InferReq],
@@ -67,6 +91,13 @@ def sample(
             return _sample_maca_uniform(
                 logits, k, p, post_penalty_mask_func, g_infer_context.platform_backend.sampling.top_p_top_k_sample
             )
+
+    if (
+        g_infer_context.platform_backend.runtime.fast_greedy
+        and post_penalty_mask_func is None
+        and _plain_greedy(reqs)
+    ):
+        return _greedy_sample(logits, torch.softmax(logits, dim=-1))
 
     (
         b_req_idx,

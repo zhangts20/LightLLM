@@ -12,6 +12,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices
 from .op import safe_exp
@@ -175,7 +176,9 @@ def chunk_scaled_dot_kkt_fwd(
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
     launch_kwargs = {"scenario": "mla;fullstage"} if is_maca() else {}
-    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
+    launch(
+        chunk_scaled_dot_kkt_fwd_kernel,
+        (NT, B * H),
         k=k,
         g=g,
         beta=beta,

@@ -15,6 +15,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices
 from .op import make_tensor_descriptor
@@ -532,7 +533,9 @@ def solve_tril(
 
     # Triton default when omitted is 4 warps / 3 stages.
     tril_cfg = {"num_warps": 4, "num_stages": 3} if run_config is None else run_config
-    merge_fn[NT, B * H](
+    launch(
+        merge_fn,
+        (NT, B * H),
         A=A,
         Ai=Ai,
         cu_seqlens=cu_seqlens,

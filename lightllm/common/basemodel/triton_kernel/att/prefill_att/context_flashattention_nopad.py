@@ -191,7 +191,11 @@ def context_attention_fwd(
     grid = lambda meta: (triton.cdiv(max_input_len, meta["BLOCK_M"]), batch * head, 1)
 
     BLOCK_N = _prefill_block_n(BLOCK_M, Lk)
-    num_warps = 4 if (Lk <= 64 or is_maca()) else 8
+    if get_backend().name == "mlu":
+        # On MLU590 a multi-warp launch can use the wrong shared-memory layout for this paged kernel.
+        num_warps = 1
+    else:
+        num_warps = 4 if (Lk <= 64 or is_maca()) else 8
     num_stages = 1
 
     if sliding_window == (-1, -1):

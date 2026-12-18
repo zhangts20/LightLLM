@@ -180,19 +180,22 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
     # gather 和 attention 初始化之前补入内部 dummy request。
     max_kv_seq_len = max(b_seq_len, default=0)
 
-    b_req_idx = torch.tensor(b_req_idx, dtype=torch.int32, device="cpu")
-    b_seq_len = torch.tensor(b_seq_len, dtype=torch.int32, device="cpu")
-    b_mtp_index = torch.tensor(b_mtp_index, dtype=torch.int32, device="cpu")
+    # Allocate pinned tensors with lifetimes managed by PyTorch for asynchronous MACA copies.
+    pin = g_infer_context.platform_backend.runtime.pin_decode_metadata
+    b_req_idx = torch.tensor(b_req_idx, dtype=torch.int32, device="cpu", pin_memory=pin)
+    b_seq_len = torch.tensor(b_seq_len, dtype=torch.int32, device="cpu", pin_memory=pin)
+    b_mtp_index = torch.tensor(b_mtp_index, dtype=torch.int32, device="cpu", pin_memory=pin)
     b_position_delta = build_b_position_delta(multimodal_params)
-    b_last_mem_index = torch.tensor(b_last_mem_index, dtype=torch.int32, device="cpu")
+    b_last_mem_index = torch.tensor(b_last_mem_index, dtype=torch.int32, device="cpu", pin_memory=pin)
 
     b_shared_seq_len = torch.tensor(
-        [req.get_radix_cache_shared_len() for req in run_reqs], dtype=torch.int32, device="cpu"
+        [req.get_radix_cache_shared_len() for req in run_reqs], dtype=torch.int32, device="cpu", pin_memory=pin
     )
     b_shared_radix_node_id = torch.tensor(
         [-1 if req.shared_kv_node is None else req.shared_kv_node.time_id % INT64_MAX for req in run_reqs],
         dtype=torch.int64,
         device="cpu",
+        pin_memory=pin,
     )
 
     # dynamic prompt cache 准备 token

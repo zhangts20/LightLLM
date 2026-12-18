@@ -22,7 +22,9 @@ def registry(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["dspark", "dflash"])
-@pytest.mark.parametrize("target_type", ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"])
+@pytest.mark.parametrize(
+    "target_type", ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "sensenova_loop"]
+)
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_qwen3_checkpoint_uses_qwen35_target_adapter(registry, mode, target_type, wrapped):
     target = {"model_type": target_type}

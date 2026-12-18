@@ -1,5 +1,6 @@
 import torch
 import time
+import os
 from typing import List
 from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
@@ -40,6 +41,9 @@ class ChunkedPrefillBackend(ModeBackend):
 
         # 用于控制每一步是执行prefill 和 decode 还是跳过
         self.control_state_machine = ControlState()
+        self.idle_poll_interval = 0.02
+        if get_env_start_args().hardware_platform == "mlu" and os.getenv("LIGHTLLM_PLATFORM_PERF") == "1":
+            self.idle_poll_interval = 0.001
 
         # 在 mtp 模式下切换绑定的prefill 和 decode 函数
         if get_env_start_args().mtp_mode is not None:
@@ -115,7 +119,7 @@ class ChunkedPrefillBackend(ModeBackend):
                     event_pack.notify_post_handle_and_wait_pre_post_handle()
                     event_pack.notify_forward_and_wait_post_handle()
                     event_pack.notify_pre_post_handle()
-                    time.sleep(0.02)
+                    time.sleep(self.idle_poll_interval)
                     continue
 
         except BaseException as e:

@@ -22,5 +22,16 @@ def test_gen_decode_params_basic():
     assert torch.equal(position_ids, b_seq_len - 1)
 
 
+@pytest.mark.parametrize("size", [1, 7, 1024, 1025])
+def test_fused_decode_matches_reference(size):
+    lengths = torch.arange(1, size + 1, dtype=torch.int32, device="cuda")
+    for inputs in (lengths, lengths[::2], lengths.long()):
+        reference = gen_decode_params(inputs)
+        fused = gen_decode_params(inputs, fused=True)
+        assert fused[2] is inputs
+        for actual, expected in zip(fused, reference):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     pytest.main()

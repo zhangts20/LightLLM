@@ -14,6 +14,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices
 from .op import exp, safe_exp
@@ -196,7 +197,9 @@ def chunk_fwd_o(
         else {}
     )
 
-    chunk_fwd_kernel_o[grid](
+    launch(
+        chunk_fwd_kernel_o,
+        grid,
         q,
         k,
         v,

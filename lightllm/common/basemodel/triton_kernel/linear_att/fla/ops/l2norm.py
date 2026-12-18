@@ -13,6 +13,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 from lightllm.common.triton_utils.autotuner import autotune
 
 BT_LIST = [8, 16, 32, 64, 128]
@@ -159,7 +160,9 @@ def _l2norm_fwd_kernel2_wrapper(x, y, eps, run_config=None):
         run_config = {"num_warps": 4}
     T, D = x.shape
     MBLOCK = 32
-    l2norm_fwd_kernel2[(triton.cdiv(T, MBLOCK),)](
+    launch(
+        l2norm_fwd_kernel2,
+        (triton.cdiv(T, MBLOCK),),
         x,
         y,
         eps,
