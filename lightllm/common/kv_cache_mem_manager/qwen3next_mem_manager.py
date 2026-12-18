@@ -136,7 +136,7 @@ class Qwen3NextMemManager(MemoryManager):
 
     def write_to_shm(self, req_manager):
         self.req_to_conv_state = req_manager.req_to_conv_state
-        self.req_to_ssm_state = req_manager.req_to_ssm_state
+        self.ssm_checkpoints = req_manager.ssm_checkpoints
         # super().write_to_shm() 会用 ForkingPickler 序列化本对象，torch 在 dump 时会把
         # CPU tensor 的 storage 原地迁到共享内存，使本进程大页 state cache 原本
         # pinned(cudaHostAlloc) 的内存退化为普通 shm mmap，之后 Triton kernel 携带该指针
@@ -222,7 +222,7 @@ class Qwen3NextLinearAttPageHelper:
         self.mem_manager = mem_manager
         self.linear_config = mem_manager.linear_config
         self.req_to_conv_state = mem_manager.req_to_conv_state
-        self.req_to_ssm_state = mem_manager.req_to_ssm_state
+        self.ssm_checkpoints = mem_manager.ssm_checkpoints
         self.global_linear_k_heads = self.linear_config.global_linear_k_heads
         self.global_linear_v_heads = self.linear_config.global_linear_v_heads
 
@@ -246,7 +246,7 @@ class Qwen3NextLinearAttPageHelper:
         self.conv_nbytes = (
             self.conv_shape[0] * self.conv_shape[1] * self.conv_shape[2] * self.req_to_conv_state.buffer.element_size()
         )
-        ssm_alignment = self.req_to_ssm_state.buffer.element_size()
+        ssm_alignment = self.ssm_checkpoints.element_size()
         # 做一下字节对齐，防止切出来的不对齐，导致一些操作的性能下降。
         self.ssm_offset = ((self.conv_nbytes + ssm_alignment - 1) // ssm_alignment) * ssm_alignment
         self.ssm_nbytes = (
@@ -254,7 +254,7 @@ class Qwen3NextLinearAttPageHelper:
             * self.ssm_shape[1]
             * self.ssm_shape[2]
             * self.ssm_shape[3]
-            * self.req_to_ssm_state.buffer.element_size()
+            * self.ssm_checkpoints.element_size()
         )
         self.state_nbytes = self.ssm_offset + self.ssm_nbytes
 
@@ -272,7 +272,7 @@ class Qwen3NextLinearAttPageHelper:
         for mem in dp_mems:
             if mem is None:
                 continue
-            assert hasattr(mem, "req_to_conv_state") and hasattr(mem, "req_to_ssm_state")
+            assert hasattr(mem, "req_to_conv_state") and hasattr(mem, "ssm_checkpoints")
             assert mem.linear_config.linear_layer_num == self.linear_config.linear_layer_num
             assert mem.linear_config.conv_kernel_size == self.linear_config.conv_kernel_size
             assert mem.linear_config.head_linear_k_dim == self.linear_config.head_linear_k_dim
@@ -286,7 +286,7 @@ class Qwen3NextLinearAttPageHelper:
         conv_page = page_bytes[0 : self.conv_nbytes].view(self.req_to_conv_state.buffer.dtype).view(self.conv_shape)
         ssm_page = (
             page_bytes[self.ssm_offset : self.ssm_offset + self.ssm_nbytes]
-            .view(self.req_to_ssm_state.buffer.dtype)
+            .view(self.ssm_checkpoints.dtype)
             .view(self.ssm_shape)
         )
         return conv_page, ssm_page
@@ -326,11 +326,6 @@ class Qwen3NextLinearAttPageHelper:
             return slot[:, :window, :].transpose(1, 2)
         return slot[..., :window]
 
-    def _get_req_state_indexes(self, req_idx: int):
-        mtp_size = get_env_start_args().mtp_step + 1
-        # Conv is one widened slot per request; SSM keeps the historical S+1 block layout.
-        return req_idx, req_idx * mtp_size
-
     def _write_one_rank(
         self,
         mem: "Qwen3NextMemManager",
@@ -339,9 +334,8 @@ class Qwen3NextLinearAttPageHelper:
         conv_page: torch.Tensor,
         ssm_page: torch.Tensor,
     ):
-        conv_req_idx, ssm_req_idx = self._get_req_state_indexes(req_idx)
-        conv_state = self._select_conv_state(mem, conv_req_idx)
-        ssm_state = mem.req_to_ssm_state.buffer[:, ssm_req_idx, ...]
+        conv_state = self._select_conv_state(mem, req_idx)
+        ssm_state = mem.ssm_checkpoints[:, req_idx]
         self._copy_conv_state_to_page(conv_state, conv_page, mem, tp_index)
         self._copy_ssm_state_to_page(ssm_state, ssm_page, mem, tp_index)
         return
@@ -519,9 +513,8 @@ class Qwen3NextLinearAttPageHelper:
         conv_page: torch.Tensor,
         ssm_page: torch.Tensor,
     ):
-        conv_req_idx, ssm_req_idx = self._get_req_state_indexes(req_idx)
-        conv_state = self._select_conv_state(mem, conv_req_idx)
-        ssm_state = mem.req_to_ssm_state.buffer[:, ssm_req_idx, ...]
+        conv_state = self._select_conv_state(mem, req_idx)
+        ssm_state = mem.ssm_checkpoints[:, req_idx]
         self._copy_page_to_conv_state(conv_page, conv_state, mem, tp_index)
         self._copy_page_to_ssm_state(ssm_page, ssm_state, mem, tp_index)
         return

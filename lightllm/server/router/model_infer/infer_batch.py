@@ -436,10 +436,9 @@ class InferenceContext:
                 b_req_idx=b_req_idx,
                 big_page_buffer_ids=big_page_buffer_ids,
                 gpu_conv_state=self.req_manager.req_to_conv_state.buffer,
-                gpu_ssm_state=self.req_manager.req_to_ssm_state.buffer,
+                gpu_ssm_state=self.req_manager.ssm_checkpoints,
                 cpu_kv_conv_state=self.radix_cache.linear_att_big_page_buffers.conv_state_cache.buffer,
                 cpu_kv_ssm_state=self.radix_cache.linear_att_big_page_buffers.ssm_state_cache.buffer,
-                mtp_step=self.args.mtp_step,
             )
 
         assert not self.args.disable_chunked_prefill, "chunked prefill mode must be enabled for linear att mixed model"
@@ -456,7 +455,6 @@ class InferenceContext:
                     )
                     if req.tail_linear_att_small_page_buffer_id is not None:
                         conv_src_idx = req.req_idx
-                        ssm_src_idx = req.req_idx * (self.args.mtp_step + 1)
                         if self.req_manager.linear_config.conv_state_feat_last():
                             committed = self.req_manager.linear_config.conv_kernel_size - 1
                             gpu_conv_state = self.req_manager.req_to_conv_state.buffer[
@@ -467,7 +465,7 @@ class InferenceContext:
                             gpu_conv_state = self.req_manager.req_to_conv_state.buffer[
                                 :, conv_src_idx, ..., :conv_cache_width
                             ]
-                        gpu_ssm_state = self.req_manager.req_to_ssm_state.buffer[:, ssm_src_idx, ...]
+                        gpu_ssm_state = self.req_manager.ssm_checkpoints[:, req.req_idx]
                         dst_buffer_idx = req.tail_linear_att_small_page_buffer_id
 
                         dst_conv_state, dst_ssm_state = self.radix_cache.linear_att_small_page_buffers.get_state_cache(

@@ -6,7 +6,7 @@ import triton.language as tl
 @triton.jit
 def _copy_linear_att_state_to_kv_buffer(
     gpu_conv_ptr,  # uint8 view: [linear_layer_num, req_num, conv_dim, gpu_conv_row_bytes]
-    gpu_ssm_ptr,  # uint8 view: [linear_layer_num, req_num * (mtp_step + 1), ssm_bytes]
+    gpu_ssm_ptr,  # uint8 view: [linear_layer_num, req_num, ssm_bytes]
     cpu_kv_conv_ptr,  # uint8 view: [buffer_num, linear_layer_num, conv_dim * cpu_conv_row_bytes]
     cpu_kv_ssm_ptr,  # uint8 view: [buffer_num, linear_layer_num, ssm_bytes]
     b_req_idx,  # [batch_size,]
@@ -24,7 +24,6 @@ def _copy_linear_att_state_to_kv_buffer(
     cpu_kv_ssm_stride_s,
     cpu_kv_ssm_stride_l,
     cpu_kv_ssm_stride_d,
-    mtp_step,
     gpu_conv_dim,  # number of conv rows
     gpu_conv_tail_dim_bytes,  # bytes copied per conv row; equals the CPU/cache row width
     gpu_ssm_tail_dim,
@@ -50,7 +49,6 @@ def _copy_linear_att_state_to_kv_buffer(
         return
 
     cur_req_idx = tl.load(b_req_idx + cur_batch).to(tl.int64)
-    cur_state_req_idx = (cur_req_idx * (mtp_step + 1)).to(tl.int64)
 
     gpu_conv_base = gpu_conv_ptr + cur_layer * gpu_conv_stride_l + cur_req_idx * gpu_conv_stride_s
     cpu_conv_base = cpu_kv_conv_ptr + big_page_buffer_idx * cpu_kv_conv_stride_s + cur_layer * cpu_kv_conv_stride_l
@@ -67,7 +65,7 @@ def _copy_linear_att_state_to_kv_buffer(
         gpu_start_off = i * BLOCK + tl.arange(0, BLOCK)
         mask = gpu_start_off < gpu_ssm_tail_dim
         ssm_data = tl.load(
-            gpu_ssm_ptr + cur_layer * gpu_ssm_stride_l + cur_state_req_idx * gpu_ssm_stride_s + gpu_start_off,
+            gpu_ssm_ptr + cur_layer * gpu_ssm_stride_l + cur_req_idx * gpu_ssm_stride_s + gpu_start_off,
             mask=mask,
         )
         dest_ssm_ptr = (
@@ -123,7 +121,6 @@ def _copy_linear_att_state_to_kv_buffer_npu(
     dst_conv_stride_l,
     dst_ssm_stride_b,
     dst_ssm_stride_l,
-    mtp_step,
     batch,
     conv_u32,
     ssm_u32,
@@ -159,8 +156,7 @@ def _copy_linear_att_state_to_kv_buffer_npu(
         else:
             col = (sub - conv_tiles) * BLOCK + offs
             mask = col < ssm_u32
-            ssm_req = (cur_req_idx * (mtp_step + 1)).to(tl.int64)
-            src = gpu_ssm_ptr + cur_layer * gpu_ssm_stride_l + ssm_req * gpu_ssm_stride_s
+            src = gpu_ssm_ptr + cur_layer * gpu_ssm_stride_l + cur_req_idx * gpu_ssm_stride_s
             dst = dst_ssm_ptr + cur_batch * dst_ssm_stride_b + cur_layer * dst_ssm_stride_l
             tl.store(dst + col, tl.load(src + col, mask=mask), mask=mask)
 
@@ -172,7 +168,6 @@ def _launch_copy_linear_att_state_to_kv_buffer_npu(
     gpu_ssm_state: torch.Tensor,
     cpu_kv_conv_state: torch.Tensor,
     cpu_kv_ssm_state: torch.Tensor,
-    mtp_step: int,
 ):
     buf_ids = big_page_buffer_ids.detach().cpu().tolist()
     valid_pos = [i for i, buf_id in enumerate(buf_ids) if buf_id >= 0]
@@ -207,7 +202,6 @@ def _launch_copy_linear_att_state_to_kv_buffer_npu(
         dst_conv_stride_l=dst_conv.stride(1),
         dst_ssm_stride_b=dst_ssm.stride(0),
         dst_ssm_stride_l=dst_ssm.stride(1),
-        mtp_step=mtp_step,
         batch=batch,
         conv_u32=conv_u32,
         ssm_u32=ssm_u32,
@@ -229,11 +223,11 @@ def copy_linear_att_state_to_kv_buffer(
     b_req_idx: torch.Tensor,
     big_page_buffer_ids: torch.Tensor,
     gpu_conv_state: torch.Tensor,  # [linear_layer_num, req_num, conv_dim, kernel_size]
-    gpu_ssm_state: torch.Tensor,  # [linear_layer_num, req_num * (mtp_step + 1), ...]
+    gpu_ssm_state: torch.Tensor,  # [linear_layer_num, req_num, ...]
     cpu_kv_conv_state: torch.Tensor,  # [buffer_num, linear_layer_num, conv_dim, kernel_size]
     cpu_kv_ssm_state: torch.Tensor,  # [buffer_num, linear_layer_num, ...]
-    mtp_step: int,
 ):
+    """gpu_ssm_state 是按请求索引的完整状态视图，跨请求的间隔由 stride 表示。"""
     if gpu_conv_state.device.type == "npu":
         _launch_copy_linear_att_state_to_kv_buffer_npu(
             b_req_idx=b_req_idx,
@@ -242,7 +236,6 @@ def copy_linear_att_state_to_kv_buffer(
             gpu_ssm_state=gpu_ssm_state,
             cpu_kv_conv_state=cpu_kv_conv_state,
             cpu_kv_ssm_state=cpu_kv_ssm_state,
-            mtp_step=mtp_step,
         )
         return
 
@@ -306,7 +299,6 @@ def copy_linear_att_state_to_kv_buffer(
         cpu_kv_ssm_stride_s=cpu_kv_ssm_state.stride(0),
         cpu_kv_ssm_stride_l=cpu_kv_ssm_state.stride(1),
         cpu_kv_ssm_stride_d=cpu_kv_ssm_state.stride(2),
-        mtp_step=mtp_step,
         gpu_conv_dim=gpu_conv_dim,
         gpu_conv_tail_dim_bytes=gpu_conv_tail_dim_bytes,
         gpu_ssm_tail_dim=gpu_ssm_tail_dim,

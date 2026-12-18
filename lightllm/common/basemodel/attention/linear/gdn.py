@@ -1,7 +1,7 @@
 import dataclasses
 import torch
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 from ..base_att import BaseAttBackend, BasePrefillAttState, BaseDecodeAttState, AttControl
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.device_utils import is_maca
@@ -126,13 +126,11 @@ class LinearAttPrefillAttState(BasePrefillAttState):
     has_initial_state: torch.Tensor = None
 
     def init_state(self):
-        backend: LinearAttBackend = self.backend
-        mtp_step = backend.mtp_step
         # 每次 _prefill 都会在 runtime infer_state 上调用 init_state。
         # prefill cuda graph 回调必须走 new_infer_state.prefill_att_state1，
         # 才能读到这里按当前 batch（含 token padding 后的 dummy request）更新的索引。
         self.b_conv_buffer_idx = self.infer_state.b_req_idx
-        self.b_ssm_buffer_idx = self.infer_state.b_req_idx * (mtp_step + 1)
+        self.b_ssm_buffer_idx = self.infer_state.req_manager.get_ssm_state_index(self.b_conv_buffer_idx)
         self.has_initial_state = self.infer_state.b_ready_cache_len > 0
         lengths = getattr(self.infer_state, "prefill_q_lengths", None)
         if lengths is not None:
@@ -156,7 +154,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         layer_num = linear_att_dict["layer_num"]
         backend: LinearAttBackend = self.backend
 
-        conv_states, ssm_states = self.infer_state.req_manager.get_mamba_cache(layer_num)
+        conv_states, ssm_states, _ = self.infer_state.req_manager.get_mamba_cache(layer_num)
         # Prefill 只读写已提交的卷积窗口。
         if backend.mtp_step > 0:
             conv_dim = backend.tp_key_dim * 2 + backend.tp_value_dim
@@ -310,21 +308,11 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
         self._init_mtp_ssm_buffer_idx(mtp_size)
 
     def _init_mtp_ssm_buffer_idx(self, mtp_size: int):
-        att_batch_size = self.b_conv_buffer_idx.shape[0]
-        # Cache allocation uses the configured capacity, not the model-local decode width.
-        # Keep all slots addressable when the previous acceptance exceeds this step's width.
-        state_capacity = self.backend.mtp_step + 1
-        assert mtp_size <= state_capacity
-        b_ssm_buffer_start_idx = (self.b_conv_buffer_idx * state_capacity).view(att_batch_size, 1)
-        state_offsets = torch.arange(
-            state_capacity,
-            device=self.infer_state.b_req_idx.device,
-            dtype=self.infer_state.b_req_idx.dtype,
-        ).view(1, state_capacity)
-        self.b_ssm_buffer_idx = b_ssm_buffer_start_idx + state_offsets
-        # NPU 和 CPU 参考实现需要显式槽位，GPU 内核自行计算。
-        if self.infer_state.b_req_idx.device.type in ("npu", "cpu"):
-            self.b_accepted_ssm_state_indices = b_ssm_buffer_start_idx[:, 0] + self.b_num_accepted_tokens - 1
+        req_manager = self.infer_state.req_manager
+        assert mtp_size <= req_manager.mtp_step + 1
+        self.b_ssm_buffer_idx, self.b_accepted_ssm_state_indices = req_manager.get_mtp_ssm_indices(
+            self.b_conv_buffer_idx, self.b_num_accepted_tokens
+        )
 
     def decode_att(
         self,
@@ -344,22 +332,24 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
         backend: LinearAttBackend = self.backend
 
         mixed_qkv, z, b, a = backend._split_qkvzba(mixed_qkvzba)
-        conv_states, ssm_states = self.infer_state.req_manager.get_mamba_cache(layer_num)
+        conv_states, ssm_states, deltas = self.infer_state.req_manager.get_mamba_cache(layer_num)
 
         draft_step = self.backend.model.mtp_manager.get_decode_draft_step(self.backend.model.is_mtp_draft_model)
         if draft_step > 0 or backend.mtp_step > 0:
-            gdn_mtp_kernel = (
-                self._gdn_mtp_kernel_npu if mixed_qkv.device.type == "npu" else self._gdn_mtp_kernel
-            )
-            core_attn_out = gdn_mtp_kernel(
-                mixed_qkv,
-                conv_states,
-                ssm_states,
-                a,
-                b,
-                self.infer_state,
-                layer_weight,
-            )
+            if mixed_qkv.device.type == "npu":
+                core_attn_out = self._gdn_mtp_kernel_npu(
+                    mixed_qkv,
+                    conv_states,
+                    ssm_states,
+                    a,
+                    b,
+                    self.infer_state,
+                    layer_weight,
+                )
+            else:
+                core_attn_out = self._gdn_mtp_kernel(
+                    mixed_qkv, conv_states, ssm_states, a, b, deltas, layer_weight
+                )
         else:
             # 非 MTP 模式下，使用线性层 decode 状态。
             core_attn_out, z = self._gdn_decode_kernel(
@@ -452,7 +442,7 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
         ssm_states: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        infer_state: "Qwen3NextInferStateInfo",
+        deltas: Optional[torch.Tensor],
         layer_weight: "Qwen3NextTransformerLayerWeight",
     ):
         from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d_mtp import (
@@ -496,6 +486,7 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             dt_bias=layer_weight.linear_dt_bias.weight,
             a_raw=a,
             b_raw=b,
+            delta_state=deltas,
         )
         return core_attn_out
 
