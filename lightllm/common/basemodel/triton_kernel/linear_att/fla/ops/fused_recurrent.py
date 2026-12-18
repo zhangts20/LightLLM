@@ -15,7 +15,7 @@ import triton.language as tl
 
 from .op import exp
 
-from lightllm.utils.device_utils import is_corex
+from lightllm.utils.device_utils import is_corex, is_maca
 
 
 @triton.heuristics(
@@ -78,11 +78,15 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
     HAS_SEPARATE_WRITE_INDICES: tl.constexpr,  # NEW: whether to use separate write indices
+    SINGLE_TOKEN: tl.constexpr,
     FUSE_GATING: tl.constexpr,  # whether to compute g/beta inline from raw values
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
+    # 普通解码每个请求只有一个 token，编译时展开循环。
+    if SINGLE_TOKEN:
+        T = 1
     if IS_VARLEN:
         bos, eos = (
             tl.load(cu_seqlens + i_n).to(tl.int64),
@@ -680,6 +684,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         INPLACE_FINAL_STATE=inplace_final_state,
         IS_KDA=False,
+        SINGLE_TOKEN=T == 1 and cu_seqlens is None and is_maca(),
         FUSE_GATING=fuse_gating,
         num_warps=num_warps,
         num_stages=num_stages,
