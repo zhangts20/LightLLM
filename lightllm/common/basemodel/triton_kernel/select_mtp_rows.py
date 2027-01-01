@@ -1,4 +1,5 @@
 """MTP verification row-selection kernels."""
+from lightllm.platform import get_backend
 
 from typing import NamedTuple
 
@@ -119,7 +120,8 @@ def select_accepted_tail_rows(
     """选取每个请求最后接受的行。草稿模型会替换的 token 字段可传入 None。"""
 
     req_num = b_req_mtp_start_loc.shape[0]
-    assert hidden.is_cuda and hidden.ndim == 2 and hidden.shape[1] > 0
+    assert get_backend().runtime.is_device_tensor(hidden)
+    assert hidden.ndim == 2 and hidden.shape[1] > 0
     assert input_ids is None or hidden.shape[0] == input_ids.shape[0]
     tensors = (
         b_req_mtp_start_loc,

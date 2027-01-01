@@ -1,5 +1,6 @@
 import torch
 import time
+import os
 from typing import List
 from lightllm.common.linear_att_cache_manager.linear_att_buffer_manager import LinearAttSnapshot
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
@@ -30,6 +31,12 @@ class ChunkedPrefillBackend(ModeBackend):
 
         # 用于控制每一步是执行prefill 和 decode 还是跳过
         self.control_state_machine = ControlState()
+        self.idle_poll_interval = 0.02
+        platform = get_env_start_args().hardware_platform
+        if os.getenv("LIGHTLLM_PLATFORM_PERF") == "1" and (
+            platform == "mlu" or (platform == "maca" and os.getenv("LIGHTLLM_MACA_FAST_IDLE") == "1")
+        ):
+            self.idle_poll_interval = 0.001
 
         # 在 mtp 模式下切换绑定的prefill 和 decode 函数
         self._sync_before_next_forward = is_musa() or is_maca()
@@ -114,7 +121,7 @@ class ChunkedPrefillBackend(ModeBackend):
                     event_pack.notify_pre_post_handle()
                     # 文本空闲时仍需及时放行下一段视觉计算，避免每层都等待一次空闲休眠。
                     if self.vision_sync is None or not self.vision_sync.has_work():
-                        time.sleep(0.02)
+                        time.sleep(self.idle_poll_interval)
                     continue
 
         except BaseException as e:

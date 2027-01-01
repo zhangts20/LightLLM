@@ -111,6 +111,12 @@ class ModeBackend:
         self.batch_max_tokens = self.args.batch_max_tokens
         self.eos_id: List[int] = kvargs.get("eos_id", [2])
         self.disable_cudagraph = self.args.disable_cudagraph
+        self.local_request_poll = (
+            self.args.hardware_platform in ("maca", "mlu")
+            and self.args.tp == self.nnodes == 1
+            and self.run_mode == "normal"
+            and os.getenv("LIGHTLLM_PLATFORM_PERF") == "1"
+        )
         self.is_multinode_tp = self.args.nnodes > 1 and self.args.dp == 1
         self.is_pd_mode = self.run_mode in ["prefill", "decode"]
         self.is_pd_decode_mode = self.run_mode == "decode"
@@ -588,6 +594,11 @@ class ModeBackend:
         return self.node_broadcast_tensor.item()
 
     def _try_read_new_reqs_normal(self):
+        if self.local_request_poll and self.node_world_size == 1 and not self.is_pd_mode:
+            if self.shm_reqs_io_buffer.may_be_ready() and self.shm_reqs_io_buffer.is_ready():
+                self._read_reqs_buffer_and_init_reqs()
+            return
+
         # 在已有的 CPU 广播前处理同卡图片，避免视觉任务和文本集合通信在同一卡上相互等待。
         if self.defer_vision_steps:
             self.defer_vision_steps -= 1

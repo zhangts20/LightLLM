@@ -4,6 +4,7 @@ import torch
 
 from lightllm.platform import get_backend
 from lightllm.platform.base.attention import register_att_backend
+from lightllm.utils.envs_utils import get_page_size
 
 from ..base_att import AttControl, BaseAttBackend, BaseDecodeAttState, BasePrefillAttState
 from .mlu_decode_attention import (
@@ -19,7 +20,13 @@ class MluFa3AttBackend(BaseAttBackend):
     def create_att_prefill_state(self, infer_state) -> "MluFa3PrefillAttState":
         return MluFa3PrefillAttState(backend=self, infer_state=infer_state)
 
-    def create_att_decode_state(self, infer_state) -> "MluFa3DecodeAttState":
+    def create_att_decode_state(self, infer_state) -> BaseDecodeAttState:
+        # CNNL rejects single-token pages. Use the same decode path as the MLU default.
+        if get_page_size() == 1:
+            from ..triton.fp import TritonDecodeAttState
+
+            return TritonDecodeAttState(backend=self, infer_state=infer_state)
+
         return MluFa3DecodeAttState(backend=self, infer_state=infer_state)
 
 

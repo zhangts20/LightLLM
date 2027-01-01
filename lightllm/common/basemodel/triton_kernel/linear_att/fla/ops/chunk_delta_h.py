@@ -12,6 +12,7 @@ import torch
 
 import triton
 import triton.language as tl
+from lightllm.common.triton_utils.mlu_launch import launch
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, safe_exp
@@ -360,7 +361,9 @@ def chunk_gated_delta_rule_fwd_h(
         assert N == 1 and 0 < save_at < T and save_at % BT == 0
         assert snapshot.is_contiguous() and snapshot.shape == (H, K, V)
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    launch(
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64,
+        grid,
         k=k,
         v=u,
         w=w,

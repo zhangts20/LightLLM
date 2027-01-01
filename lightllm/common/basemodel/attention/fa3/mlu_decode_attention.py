@@ -1,4 +1,5 @@
 import torch
+from lightllm.utils.envs_utils import get_page_size
 
 from lightllm.utils.log_utils import init_logger
 
@@ -13,6 +14,12 @@ def decode_block_table_width(model, batch_size: int, max_kv_seq_len: int) -> int
 
 
 def prepare_mlu_decode_block_table(infer_state, width: int) -> torch.Tensor:
+    if get_page_size() == 16:
+        # CNNL consumes physical page IDs. Only inspect the first slot of each page.
+        first = infer_state.req_manager.req_to_token_indexs[:, :width:16]
+        pages = first.index_select(0, infer_state.b_req_idx.long()).to(torch.int32) // 16
+        starts = torch.arange(pages.shape[1], device=pages.device, dtype=torch.int32) * 16
+        return pages.masked_fill(starts[None, :] >= infer_state.b_seq_len[:, None], 0).contiguous()
     rows = infer_state.req_manager.req_to_token_indexs.index_select(
         0, infer_state.b_req_idx.to(dtype=torch.int64)
     )
@@ -39,17 +46,28 @@ def mlu_decode_attention_fwd(
     q_in = q.view(batch, 1, q_heads, head_dim)
     out_in = out.view(batch, 1, q_heads, head_dim)
     scale = 1.0 / (head_dim ** 0.5)
+    if get_page_size() == 16:
+        # The standard cache interleaves K and V heads in each token row.
+        # Reorder the physical slots once per layer for CNNL's [page, head, token, dim].
+        slots, heads, dim = k.shape
+        assert slots % 16 == 0 and tuple(v.shape) == (slots, heads, dim)
+        # K and V are views returned by MemoryManager.get_att_input_params.
+        # Retain independent copies for layouts with separate storage.
+        k_cache = k.view(-1, 16, heads, dim).transpose(1, 2).contiguous()
+        v_cache = v.view(-1, 16, heads, dim).transpose(1, 2).contiguous()
+    else:
+        k_cache, v_cache = k.unsqueeze(2), v.unsqueeze(2)
     tmo.single_query_cached_kv_attn(
         q_in,
-        k.unsqueeze(2),
-        v.unsqueeze(2),
+        k_cache,
+        v_cache,
         out_in,
         block_tables,
         context_lens,
         None,
         None,
         None,
-        int(block_tables.shape[1]),
+        int(block_tables.shape[1]) * (16 if get_page_size() == 16 else 1),
         int(window_left),
         -1,
         scale,

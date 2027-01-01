@@ -187,6 +187,7 @@ class LinearAttCacheConfig:
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
+            "minicpmv4_6",
             *QWEN4_MODEL_TYPES,
         ]
         llm_config = model_cfg.get("text_config", model_cfg)

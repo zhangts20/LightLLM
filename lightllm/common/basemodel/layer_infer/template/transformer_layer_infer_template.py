@@ -135,7 +135,10 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
                 self.platform_backend.runtime.empty_cache()
                 return o_shape, o_dtype, o_device
 
-            o_shape, o_dtype, o_device = get_o_shape_dtype_device()
+            if getattr(infer_state.prefill_att_state, "output_matches_query", False):
+                o_shape, o_dtype, o_device = q.shape, q.dtype, q.device
+            else:
+                o_shape, o_dtype, o_device = get_o_shape_dtype_device()
             infer_state.prefill_cuda_graph_create_graph_obj()
             infer_state.prefill_cuda_graph_get_current_capture_graph().__enter__()
             o = torch.empty(o_shape, dtype=o_dtype, device=o_device)

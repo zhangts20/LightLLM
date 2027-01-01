@@ -103,6 +103,9 @@ def _refresh_cuda_graph_decode_plan(
     qo_indptr_host = flashinfer_decode._get_range_buf(batch_size + 1, "cpu")
     kv_lens_arr_host = (indptr_host[1:] - indptr_host[:-1]).contiguous()
     with decode_wrapper.device as device:
+        # Newer FlashInfer builds infer the current stream and omit the last plan argument.
+        get_stream = getattr(flashinfer_decode, "get_cuda_stream", None)
+        stream_args = (get_stream(device),) if get_stream is not None else ()
         decode_wrapper._plan_info = cached_module.plan(
             decode_wrapper._float_workspace_buffer,
             decode_wrapper._int_workspace_buffer,
@@ -119,5 +122,5 @@ def _refresh_cuda_graph_decode_plan(
             head_dim,
             head_dim,
             False,
-            flashinfer_decode.get_cuda_stream(device),
+            *stream_args,
         )

@@ -178,6 +178,7 @@ class InferStateInfo:
 
     def _copy_graph_tensors(self, source: "InferStateInfo", *, prefill: bool):
         skip = self._prefill_graph_skip if prefill else self._decode_graph_skip
+        destinations, sources = [], []
         for name, value in vars(source).items():
             if not isinstance(value, torch.Tensor) or name in skip:
                 continue
@@ -185,7 +186,9 @@ class InferStateInfo:
             if target is None or (prefill and target.shape != value.shape):
                 continue
             if target.data_ptr() != value.data_ptr():
-                target.copy_(value, non_blocking=True)
+                destinations.append(target)
+                sources.append(value)
+        self.platform_backend.runtime.copy_tensors(destinations, sources)
 
     def copy_for_cuda_graph(self, new_infer_state: "InferStateInfo"):
         self._copy_graph_tensors(new_infer_state, prefill=False)
